@@ -355,6 +355,45 @@ export interface Settings {
   localServer: string;
   localServerB: string;
   refreshInterval: number;
+  desktopNotifications: boolean;
+}
+
+export function notifyDesktop(
+  title: string,
+  body: string,
+  onClick?: () => void,
+): boolean {
+  if (typeof window === "undefined" || typeof Notification === "undefined") {
+    return false;
+  }
+  if (Notification.permission !== "granted") return false;
+  try {
+    const n = new Notification(title, { body });
+    if (onClick) {
+      n.onclick = () => {
+        window.focus();
+        onClick();
+      };
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function requestNotificationPermission(): Promise<
+  NotificationPermission | "unsupported"
+> {
+  if (typeof window === "undefined" || typeof Notification === "undefined") {
+    return "unsupported";
+  }
+  if (Notification.permission === "granted") return "granted";
+  if (Notification.permission === "denied") return "denied";
+  try {
+    return await Notification.requestPermission();
+  } catch {
+    return "denied";
+  }
 }
 
 export interface TerminalTab {
@@ -411,6 +450,7 @@ function loadSettings(): Settings {
     localServer: "localhost:8090",
     localServerB: "localhost:8091",
     refreshInterval: 4,
+    desktopNotifications: false,
   };
   try {
     return {
@@ -474,6 +514,8 @@ export class Store extends EventTarget {
   private nextID = 1;
   private detailSig = new Map<string, string>();
   private wsSig = new Map<string, string>();
+  private prevTaskPhases = new Map<string, Phase>();
+  private notifiedEvents = new Set<string>();
   private askedTask = new URLSearchParams(location.search).get("task");
   private askedTerminal = new URLSearchParams(location.search).has("terminal");
 
@@ -562,6 +604,7 @@ export class Store extends EventTarget {
     }
     this.detailSig.clear();
     this.wsSig.clear();
+    this.prevTaskPhases.clear();
     this.set({
       ...patch,
       tasks: [],
@@ -861,6 +904,22 @@ export class Store extends EventTarget {
     this.set({ activity: [entry, ...this.state.activity].slice(0, 200) });
   }
 
+  notifyEvent(
+    dedupeKey: string,
+    title: string,
+    body: string,
+    taskID?: string,
+  ): boolean {
+    if (!this.state.settings.desktopNotifications) return false;
+    if (this.notifiedEvents.has(dedupeKey)) return false;
+    this.notifiedEvents.add(dedupeKey);
+    return notifyDesktop(title, body, () => {
+      if (taskID) {
+        this.set({ selectedTaskID: taskID, section: "overview" });
+      }
+    });
+  }
+
   async refresh(force = false): Promise<void> {
     if ((this.state.isRefreshing && !force) || !this.state.context) return;
     this.set({ isRefreshing: true });
@@ -1000,6 +1059,22 @@ export class Store extends EventTarget {
 
       const counts: Record<string, number> = {};
       for (const t of tasks) counts[t.phase] = (counts[t.phase] ?? 0) + 1;
+
+      if (this.prevTaskPhases.size > 0) {
+        const ctx = this.state.context || "local";
+        for (const t of tasks) {
+          const prev = this.prevTaskPhases.get(t.id);
+          if (t.phase === "failed" && prev !== "failed") {
+            this.notifyEvent(
+              `crash:${ctx}:${t.id}`,
+              `Task crashed: ${t.name}`,
+              `${t.name} transitioned to Failed on ${ctx}`,
+              t.id,
+            );
+          }
+        }
+      }
+      this.prevTaskPhases = new Map(tasks.map((t) => [t.id, t.phase]));
       const snapshots = isLocalContext(this.state.context)
         ? await this.loadSnapshots()
         : ([] as WorkspaceSnapshot[]);

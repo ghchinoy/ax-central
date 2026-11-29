@@ -78,6 +78,7 @@ import {
   store,
 } from "./model/store";
 import { TOOLS } from "./tools";
+import { classifyLogLine } from "./views/task-logs";
 import { parseJaegerTraceJSON, parseSlogFields } from "./views/task-logs";
 
 beforeEach(() => {
@@ -1148,6 +1149,135 @@ describe("WebMCP ToolHost & AX tools", () => {
       expect(axeRes.violations).toEqual([]);
     } finally {
       window.studio.run = origRun;
+    }
+  });
+
+  it("classifies/highlights log errors & exit markers and fires deduped opt-in desktop notifications (ax-central-6n3)", async () => {
+    expect(classifyLogLine("container exited with code 137 (OOMKilled)")).toBe(
+      "exit",
+    );
+    expect(classifyLogLine("time=... level=ERROR msg=boom")).toBe("error");
+    expect(classifyLogLine("Traceback (most recent call last):")).toBe("error");
+    expect(classifyLogLine("[AGY-HITL-REQUIRED] --id req-99")).toBe("warn");
+    expect(classifyLogLine("Server listening on :80")).toBeNull();
+
+    // Verify opt-in & deduplication behavior of store.notifyEvent
+    const fired: { title: string; body?: string }[] = [];
+    const origNotification = window.Notification;
+    class FakeNotification {
+      static permission: NotificationPermission = "granted";
+      onclick: (() => void) | null = null;
+      constructor(title: string, opts?: NotificationOptions) {
+        fired.push({ title, body: opts?.body });
+      }
+    }
+    Object.defineProperty(window, "Notification", {
+      value: FakeNotification,
+      configurable: true,
+    });
+    try {
+      store.updateSettings({ desktopNotifications: false });
+      expect(
+        store.notifyEvent("test:disabled", "Should not fire", "nope"),
+      ).toBe(false);
+      expect(fired).toHaveLength(0);
+
+      store.updateSettings({ desktopNotifications: true });
+      expect(
+        store.notifyEvent("crash:local:default/t1", "Task crashed: t1", "boom"),
+      ).toBe(true);
+      // Second call with the same dedupe key must not spam
+      expect(
+        store.notifyEvent("crash:local:default/t1", "Task crashed: t1", "boom"),
+      ).toBe(false);
+      expect(fired).toHaveLength(1);
+
+      // Verify <ax-task-logs> renders highlighted error/exit/warn lines and passes WCAG
+      document.documentElement.dataset.theme = "light";
+      const logsEl = document.createElement("ax-task-logs") as HTMLElement & {
+        task: unknown;
+        lines: unknown[];
+        updateComplete: Promise<boolean>;
+      };
+      logsEl.task = {
+        id: "default/t1",
+        name: "t1",
+        atespace: "default",
+        phase: "failed",
+        age: "1m",
+      };
+      document.body.append(logsEl);
+      await logsEl.updateComplete;
+      (
+        logsEl as unknown as {
+          lines: {
+            id: number;
+            time: string;
+            text: string;
+            source: string;
+            runner: boolean;
+            severity: string | null;
+          }[];
+        }
+      ).lines = [
+        {
+          id: 1,
+          time: "12:00:00",
+          text: "Booting agent",
+          source: "guest",
+          runner: false,
+          severity: null,
+        },
+        {
+          id: 2,
+          time: "12:00:01",
+          text: "WARN retrying request",
+          source: "guest",
+          runner: false,
+          severity: "warn",
+        },
+        {
+          id: 3,
+          time: "12:00:02",
+          text: "ERROR connection refused",
+          source: "guest",
+          runner: false,
+          severity: "error",
+        },
+        {
+          id: 4,
+          time: "12:00:03",
+          text: "process exited with code 137",
+          source: "guest",
+          runner: false,
+          severity: "exit",
+        },
+      ];
+      await logsEl.updateComplete;
+
+      const root = logsEl.shadowRoot!;
+      expect(root.querySelector(".log-error")).not.toBeNull();
+      expect(root.querySelector(".log-exit")).not.toBeNull();
+      expect(root.querySelector(".log-warn")).not.toBeNull();
+      const errToggle =
+        root.querySelector<HTMLButtonElement>(".log-err-toggle");
+      expect((errToggle?.textContent ?? "").replace(/\s+/g, " ")).toContain(
+        "2 errors",
+      );
+      errToggle!.click();
+      await logsEl.updateComplete;
+      expect(root.querySelectorAll(".task-log-line")).toHaveLength(2);
+
+      const axeRes = await axe.run(document.body, {
+        runOnly: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"],
+      });
+      expect(axeRes.violations).toEqual([]);
+    } finally {
+      store.updateSettings({ desktopNotifications: false });
+      Object.defineProperty(window, "Notification", {
+        value: origNotification,
+        configurable: true,
+      });
     }
   });
 

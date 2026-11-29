@@ -22,7 +22,11 @@ import { type IconName, icon, renderPulseDot, renderSpinner } from "./icons";
 import { clusters } from "./model/clusters";
 import { designer } from "./model/designer";
 import { type AXContext, shortName } from "./model/resources";
-import { type Section, store } from "./model/store";
+import {
+  type Section,
+  requestNotificationPermission,
+  store,
+} from "./model/store";
 import { ToolCallEvent, ToolHost } from "./registry";
 import { sharedStyles } from "./shared-styles";
 import "./theme.css";
@@ -120,6 +124,8 @@ export class AxCentral extends LitElement {
   @state() private setExpPath = store.state.settings.experimentsPath;
   @state() private setLocalServer = store.state.settings.localServer;
   @state() private setIntervalVal = store.state.settings.refreshInterval;
+  @state() private setDesktopNotify = store.state.settings.desktopNotifications;
+  @state() private notifyPermHint = "";
   @state() private newRegTitle = "";
   @state() private newRegPrefix = "";
   @state() private newRegImages = "";
@@ -286,6 +292,8 @@ export class AxCentral extends LitElement {
     this.setExpPath = store.state.settings.experimentsPath;
     this.setLocalServer = store.state.settings.localServer;
     this.setIntervalVal = store.state.settings.refreshInterval;
+    this.setDesktopNotify = store.state.settings.desktopNotifications;
+    this.notifyPermHint = "";
     this.resolveAxBinary(this.setAxPath);
     store.set({ settingsOpen: true });
   }
@@ -310,6 +318,7 @@ export class AxCentral extends LitElement {
       experimentsPath: this.setExpPath,
       localServer: this.setLocalServer,
       refreshInterval: this.setIntervalVal,
+      desktopNotifications: this.setDesktopNotify,
     });
     store.set({ settingsOpen: false });
     if (axChanged) {
@@ -565,6 +574,45 @@ export class AxCentral extends LitElement {
               <span class="mono" style="width:32px;text-align:right"
                 >${this.setIntervalVal}s</span
               >
+            </div>
+            <label style="margin-top:6px">Desktop alerts</label>
+            <div class="col" style="gap:4px;margin-top:6px">
+              <label
+                class="row"
+                style="gap:8px;cursor:pointer;font-size:12.5px"
+              >
+                <input
+                  type="checkbox"
+                  aria-label="Enable desktop notifications"
+                  .checked=${this.setDesktopNotify}
+                  @change=${async (e: Event) => {
+                    const checked = (e.target as HTMLInputElement).checked;
+                    this.setDesktopNotify = checked;
+                    this.notifyPermHint = "";
+                    if (checked) {
+                      const perm = await requestNotificationPermission();
+                      if (perm === "denied") {
+                        this.notifyPermHint =
+                          "Notifications are blocked in OS / browser settings.";
+                      } else if (perm === "unsupported") {
+                        this.notifyPermHint =
+                          "Desktop notifications are not supported in this host.";
+                      }
+                    }
+                  }}
+                />
+                <span
+                  >Notify once when a task crashes or awaits a dgem HITL safety
+                  gate</span
+                >
+              </label>
+              ${
+                this.notifyPermHint
+                  ? html`<span class="caption" style="color:var(--warn)"
+                      >${this.notifyPermHint}</span
+                    >`
+                  : nothing
+              }
             </div>
           </div>
 

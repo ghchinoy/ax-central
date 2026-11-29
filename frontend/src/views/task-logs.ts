@@ -35,6 +35,23 @@ import { sharedStyles } from "../shared-styles";
 
 export type LogSource = "guest" | "substrate" | "otel" | "runsc";
 export type LogFilter = "all" | "guest" | "substrate" | "otel";
+export type LogSeverity = "error" | "warn" | "exit" | null;
+
+const EXIT_MARKER_RE =
+  /\b(?:exited with code\s+[1-9]\d*|exit status\s+[1-9]\d*|exit code[:=\s]+[1-9]\d*|signal:\s*killed|OOMKilled|SIGKILL|SIGTERM|process exited)\b/i;
+const ERROR_LINE_RE =
+  /(?:\blevel=(?:ERROR|error|FATAL|fatal)\b|\b(?:ERROR|FATAL|PANIC|CRITICAL)\b|Traceback \(most recent call last\)|\b(?:RuntimeError|ValueError|TypeError|Exception):|\bpermission denied\b|\bconnection refused\b|\[AGY-HITL-DENIED\])/;
+const WARN_LINE_RE =
+  /(?:\blevel=(?:WARN|warn|WARNING|warning)\b|\bWARN(?:ING)?\b|\[AGY-HITL-REQUIRED\])/;
+
+/** Classifies a task log line for visual highlighting in <ax-task-logs>. */
+export function classifyLogLine(text: string): LogSeverity {
+  if (!text) return null;
+  if (EXIT_MARKER_RE.test(text)) return "exit";
+  if (ERROR_LINE_RE.test(text)) return "error";
+  if (WARN_LINE_RE.test(text)) return "warn";
+  return null;
+}
 
 export interface LogLine {
   id: number;
@@ -42,6 +59,7 @@ export interface LogLine {
   text: string;
   source: LogSource;
   runner: boolean;
+  severity?: LogSeverity;
   traceID?: string;
   spanID?: string;
 }
@@ -162,6 +180,7 @@ export class AxTaskLogs extends LitElement {
     summary: string;
     status: "pending" | "allowed" | "denied";
   }[] = [];
+  @state() private errorsOnly = false;
   @query(".task-logs") private box?: HTMLElement;
 
   private pinned = true;
@@ -392,15 +411,22 @@ export class AxTaskLogs extends LitElement {
           isSafeResourceName(hitlID) &&
           !this.pendingHitl.some((h) => h.id === hitlID)
         ) {
+          const summary =
+            fields.span || text.replace(/^.*\[AGY-HITL-REQUIRED\]\s*/, "");
           this.pendingHitl = [
             ...this.pendingHitl,
             {
               id: hitlID,
-              summary:
-                fields.span || text.replace(/^.*\[AGY-HITL-REQUIRED\]\s*/, ""),
+              summary,
               status: "pending",
             },
           ];
+          store.notifyEvent(
+            `hitl:${ctx}:${t.id}:${hitlID}`,
+            `dgem HITL approval needed: ${t.name}`,
+            summary || `Request ${hitlID} awaits approval`,
+            t.id,
+          );
         }
       }
 
@@ -419,6 +445,7 @@ export class AxTaskLogs extends LitElement {
           isRunsc ||
           effectiveSource === "substrate" ||
           /^time=\S+ level=\w+ msg=/.test(text),
+        severity: classifyLogLine(text),
         traceID: resolvedTraceID,
         spanID: resolvedSpanID,
       });
@@ -664,6 +691,9 @@ export class AxTaskLogs extends LitElement {
   private visibleLines(): LogLine[] {
     return this.lines.filter((l) => {
       if (l.source === "runsc" && !this.showRunsc) return false;
+      if (this.errorsOnly && l.severity !== "error" && l.severity !== "exit") {
+        return false;
+      }
       if (this.filter === "all") return true;
       if (this.filter === "guest")
         return (
@@ -677,8 +707,9 @@ export class AxTaskLogs extends LitElement {
   }
 
   private renderLogLine = (l: LogLine): TemplateResult => {
+    const sevClass = l.severity ? `log-${l.severity}` : "";
     const cls =
-      `task-log-line ${l.runner ? "runner" : ""} src-${l.source}`.trim();
+      `task-log-line ${l.runner ? "runner" : ""} src-${l.source} ${sevClass}`.trim();
     const text = l.text.replace(/\r/g, "") || " ";
     const tid = l.traceID;
     const label = tid ? `trace:${tid.slice(0, 7)}` : "";
@@ -959,6 +990,9 @@ export class AxTaskLogs extends LitElement {
           : "No output in the last 24 hours.";
     const emptyLine = html`<span class="faint">${emptyText}</span>`;
     const hasRunsc = this.lines.some((l) => l.source === "runsc");
+    const errorCount = this.lines.filter(
+      (l) => l.severity === "error" || l.severity === "exit",
+    ).length;
 
     return html`
       <div class="row log-filters">
@@ -981,6 +1015,21 @@ export class AxTaskLogs extends LitElement {
             `,
           )}
         </div>
+        ${
+          errorCount > 0
+            ? html`
+                <button
+                  class="btn small ghost log-err-toggle ${this.errorsOnly ? "active" : ""}"
+                  aria-pressed=${this.errorsOnly ? "true" : "false"}
+                  title="Show only highlighted errors and exit markers"
+                  @click=${() => (this.errorsOnly = !this.errorsOnly)}
+                >
+                  ${icon("alert", 11, { color: "var(--danger)" })} ${errorCount}
+                  ${errorCount === 1 ? "error" : "errors"}
+                </button>
+              `
+            : nothing
+        }
         ${
           hasRunsc
             ? html`
@@ -1152,6 +1201,31 @@ export class AxTaskLogs extends LitElement {
       }
       .task-logs .src-substrate {
         color: #be95ff;
+      }
+      .task-logs .log-error {
+        color: #ff9494;
+        background: rgba(255, 107, 107, 0.14);
+        border-left: 2px solid #ff6b6b;
+        padding-left: 6px;
+        margin-left: -6px;
+      }
+      .task-logs .log-exit {
+        color: #ffc078;
+        background: rgba(255, 184, 108, 0.14);
+        border-left: 2px solid #ffb86c;
+        padding-left: 6px;
+        margin-left: -6px;
+        font-weight: 600;
+      }
+      .task-logs .log-warn {
+        color: #ffe066;
+        border-left: 2px solid #ffd166;
+        padding-left: 6px;
+        margin-left: -6px;
+      }
+      .log-err-toggle.active {
+        background: color-mix(in srgb, var(--danger) 14%, transparent);
+        color: var(--danger);
       }
       .trace-pill {
         display: inline-flex;
