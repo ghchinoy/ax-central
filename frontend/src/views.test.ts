@@ -48,6 +48,7 @@ import {
   portable,
 } from "./model/move";
 import {
+  buildTaskCLICommands,
   isSafeResourceName,
   parseContexts,
   parseTaskYAML,
@@ -71,6 +72,7 @@ import {
   validateCredentialSecretInput,
 } from "./model/secrets";
 import {
+  matchSnapshotForTask,
   parseTraceJSONLToFrames,
   serializeDVRFramesToJSONL,
   store,
@@ -1012,6 +1014,138 @@ describe("WebMCP ToolHost & AX tools", () => {
       expect(refPill).not.toBeNull();
       refPill!.click();
       expect(store.state.selectedTaskID).toBe("default/gemini-a1b2c3");
+    } finally {
+      window.studio.run = origRun;
+    }
+  });
+
+  it("builds copy-ready ax CLI commands (ax-central-4hp) and correlates Map replay nodes with Workspace Snapshots inline (ax-central-mg3)", async () => {
+    const localCmds = buildTaskCLICommands(
+      { name: "triage-1", phase: "running" },
+      ["--server", "localhost:8090", "-a", "default"],
+      { ATENET_ROUTER_ADDR: "127.0.0.1:50051" },
+    );
+    expect(localCmds.map((c) => c.command)).toEqual([
+      "ATENET_ROUTER_ADDR=127.0.0.1:50051 ax --server localhost:8090 -a default ssh triage-1",
+      "ax --server localhost:8090 -a default describe task triage-1",
+      "ax --server localhost:8090 -a default suspend task triage-1",
+    ]);
+    const suspendedCmds = buildTaskCLICommands(
+      { name: "triage-1", phase: "suspended" },
+      ["--context", "kind-ax-local", "-a", "team-a"],
+      { KUBECONFIG: "/tmp/kc.yaml" },
+    );
+    expect(suspendedCmds[2]?.command).toBe(
+      "KUBECONFIG=/tmp/kc.yaml ax --context kind-ax-local -a team-a resume task triage-1",
+    );
+
+    // Snapshot pointer round-trip in saved DVR JSONL + matchSnapshotForTask
+    const snapPtr = {
+      name: "dgem-mcp-triage",
+      atespace: "default",
+      path: "/tmp/snapshots/default/dgem-mcp-triage.tar.gz",
+      sizeBytes: 2048,
+      updatedAt: "2026-11-29 10:00:00",
+    };
+    const jsonl = serializeDVRFramesToJSONL(
+      [
+        {
+          date: 1700000000000,
+          label: "10:00:00",
+          note: "Completed triage",
+          tasks: [
+            {
+              id: "default/dgem-mcp-triage",
+              name: "dgem-mcp-triage",
+              atespace: "default",
+              phase: "suspended",
+              age: "5m",
+            },
+          ],
+          workspaces: [],
+          details: {},
+        },
+      ],
+      {
+        context: "local",
+        atespace: "default",
+        backend: "substrate-local:apple",
+        recorded_at: "2026-11-29T10:00:00Z",
+        snapshots: { "dgem-mcp-triage": snapPtr },
+      },
+    );
+    const parsedFrames = parseTraceJSONLToFrames(jsonl);
+    expect(parsedFrames).toHaveLength(1);
+    const matched = matchSnapshotForTask(
+      parsedFrames[0]!.tasks[0]!,
+      [],
+      parsedFrames[0]!.snapshots,
+    );
+    expect(matched?.path).toBe(snapPtr.path);
+
+    // Render <ax-task-inspector> on a historical/deleted trace replay node with correlated snapshot
+    const origRun = window.studio.run;
+    window.studio.run = async (req) => {
+      if (req.program === "python3") {
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            files: ["REPORT.md", "notes.txt"],
+            previews: { "REPORT.md": "# Post-mortem findings\nAll clear.\n" },
+          }),
+          stderr: "",
+        };
+      }
+      return origRun(req);
+    };
+    try {
+      document.documentElement.dataset.theme = "light";
+      store.set({ context: "local", atespace: "default" });
+      const insp = document.createElement(
+        "ax-task-inspector",
+      ) as HTMLElement & {
+        task: unknown;
+        replaySnapshot: unknown;
+        isReplay: boolean;
+        updateComplete: Promise<boolean>;
+      };
+      insp.task = parsedFrames[0]!.tasks[0]!;
+      insp.replaySnapshot = snapPtr;
+      insp.isReplay = true;
+      document.body.append(insp);
+      await insp.updateComplete;
+
+      const root = insp.shadowRoot!;
+      expect(
+        root.querySelector('button[aria-label="Copy ax ssh command"]'),
+      ).not.toBeNull();
+      expect(
+        root.querySelector('button[aria-label="Copy ax describe command"]'),
+      ).not.toBeNull();
+      expect(
+        root.querySelector('button[aria-label="Copy ax resume command"]'),
+      ).not.toBeNull();
+      expect(root.textContent).toContain("Workspace Snapshot");
+      expect(root.textContent).toContain("dgem-mcp-triage.tar.gz");
+
+      const inspectFilesBtn = [...root.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Inspect Files"),
+      );
+      expect(inspectFilesBtn).toBeDefined();
+      inspectFilesBtn!.click();
+      await new Promise((r) => setTimeout(r, 30));
+      await insp.updateComplete;
+
+      expect(root.textContent).toContain("REPORT.md");
+      expect(root.textContent).toContain("Post-mortem findings");
+
+      const inner = root.querySelector(".inspector-inner") as HTMLElement;
+      inner.style.animation = "none";
+      inner.style.opacity = "1";
+      const axeRes = await axe.run(document.body, {
+        runOnly: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"],
+      });
+      expect(axeRes.violations).toEqual([]);
     } finally {
       window.studio.run = origRun;
     }

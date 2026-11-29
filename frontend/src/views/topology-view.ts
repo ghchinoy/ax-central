@@ -31,6 +31,7 @@ import {
   type DVRFrame,
   type State,
   type TraceFileEntry,
+  matchSnapshotForTask,
   store,
 } from "../model/store";
 import { sharedStyles } from "../shared-styles";
@@ -771,6 +772,13 @@ export class AxTopology extends LitElement {
                           const d = describeNode(n.kind);
                           const task =
                             n.kind.type === "task" ? n.kind.task : null;
+                          const nodeSnap = task
+                            ? matchSnapshotForTask(
+                                task,
+                                s.snapshots,
+                                activeFrame?.snapshots,
+                              )
+                            : null;
                           return html`
                             <div
                               class="topo-node card ${
@@ -780,7 +788,11 @@ export class AxTopology extends LitElement {
                                   ? "selected"
                                   : ""
                               }"
-                              title=${d.tooltip}
+                              title=${
+                                nodeSnap
+                                  ? `${d.tooltip} · Snapshot ${nodeSnap.name}.tar.gz available`
+                                  : d.tooltip
+                              }
                               style="left:${n.x - NODE_W / 2}px;top:${
                                 n.y - NODE_H / 2
                               }px;width:${NODE_W}px;height:${NODE_H}px;opacity:${
@@ -812,6 +824,17 @@ export class AxTopology extends LitElement {
                                   ${d.subtitle}
                                 </div>
                               </div>
+                              ${
+                                nodeSnap
+                                  ? html`<span
+                                      class="topo-snap-dot"
+                                      title="Workspace snapshot: ${nodeSnap.name}.tar.gz"
+                                      >${icon("save", 11, {
+                                        color: "var(--teal)",
+                                      })}</span
+                                    >`
+                                  : nothing
+                              }
                               ${task ? renderPhaseIcon(task.phase, 13) : nothing}
                             </div>
                           `;
@@ -823,7 +846,32 @@ export class AxTopology extends LitElement {
           </div>
           ${this.renderDVRBar(frames, activeFrame)}
         </div>
-        <ax-task-inspector></ax-task-inspector>
+        ${(() => {
+          const replayTask =
+            !isLiveFollowing && s.selectedTaskID
+              ? (viewState.tasks.find((x) => x.id === s.selectedTaskID) ?? null)
+              : null;
+          const inspTask =
+            replayTask ??
+            s.tasks.find((x) => x.id === s.selectedTaskID) ??
+            null;
+          const inspDetail = replayTask
+            ? (viewState.details[replayTask.id] ?? null)
+            : null;
+          const inspSnap = inspTask
+            ? matchSnapshotForTask(
+                inspTask,
+                s.snapshots,
+                activeFrame?.snapshots,
+              )
+            : null;
+          return html`<ax-task-inspector
+            .task=${replayTask}
+            .replayDetail=${inspDetail}
+            .replaySnapshot=${inspSnap}
+            .isReplay=${!isLiveFollowing}
+          ></ax-task-inspector>`;
+        })()}
       </div>
     `;
   }
@@ -962,6 +1010,11 @@ export class AxTopology extends LitElement {
       .topo-sub {
         font-size: 11px;
         color: var(--on-surface-variant);
+      }
+      .topo-snap-dot {
+        display: inline-flex;
+        align-items: center;
+        flex: none;
       }
     `,
   ];

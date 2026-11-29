@@ -500,6 +500,58 @@ export function isSafeResourceName(s: string): boolean {
   return !s.startsWith("-") && SAFE_RESOURCE_RE.test(s);
 }
 
+export interface TaskCLICommand {
+  id: "ssh" | "describe" | "toggle";
+  label: string;
+  command: string;
+}
+
+function shellQuote(s: string): string {
+  return /^[a-zA-Z0-9._:/@=-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Builds copy-ready `ax` CLI commands for an inspected task pre-filled with
+ * the active --server / --context, -a atespace, and required env vars.
+ */
+export function buildTaskCLICommands(
+  task: Pick<AXTask, "name" | "phase">,
+  scopeArgs: string[],
+  env?: Record<string, string>,
+): TaskCLICommand[] {
+  const scopeStr = scopeArgs.map(shellQuote).join(" ");
+  const name = shellQuote(task.name);
+  const envPrefix = (keys: string[]) => {
+    if (!env) return "";
+    const parts = keys
+      .filter((k) => Boolean(env[k]))
+      .map((k) => `${k}=${shellQuote(env[k]!)}`);
+    return parts.length ? `${parts.join(" ")} ` : "";
+  };
+  const kubePrefix = envPrefix(["KUBECONFIG"]);
+  const sshPrefix = envPrefix(["KUBECONFIG", "ATENET_ROUTER_ADDR"]);
+  const base = `${kubePrefix}ax${scopeStr ? ` ${scopeStr}` : ""}`;
+  const sshBase = `${sshPrefix}ax${scopeStr ? ` ${scopeStr}` : ""}`;
+  const isRunning = task.phase === "running" || task.phase === "pending";
+  return [
+    {
+      id: "ssh",
+      label: "ax ssh",
+      command: `${sshBase} ssh ${name}`,
+    },
+    {
+      id: "describe",
+      label: "ax describe",
+      command: `${base} describe task ${name}`,
+    },
+    {
+      id: "toggle",
+      label: isRunning ? "ax suspend" : "ax resume",
+      command: `${base} ${isRunning ? "suspend" : "resume"} task ${name}`,
+    },
+  ];
+}
+
 /** Substrate rejects images that aren't pinned by digest. */
 export function validateImage(s: string): string | null {
   if (!s) return null;

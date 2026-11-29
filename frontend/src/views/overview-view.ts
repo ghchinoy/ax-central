@@ -32,6 +32,8 @@ import {
   type Condition,
   PHASES,
   type Phase,
+  type TaskDetail,
+  buildTaskCLICommands,
   comparePhase,
   isLocalContext,
   phaseColor,
@@ -53,7 +55,11 @@ import {
   needsPinning,
   taskExistsAt,
 } from "../model/move";
-import { type WorkspaceSnapshot, store } from "../model/store";
+import {
+  type WorkspaceSnapshot,
+  matchSnapshotForTask,
+  store,
+} from "../model/store";
 import { sharedStyles } from "../shared-styles";
 import "./task-logs";
 
@@ -163,8 +169,13 @@ function loadInspectorWidth(): number {
 @customElement("ax-task-inspector")
 export class AxTaskInspector extends LitElement {
   @property({ attribute: false }) task: AXTask | null = null;
+  @property({ attribute: false }) replayDetail: TaskDetail | null = null;
+  @property({ attribute: false }) replaySnapshot: WorkspaceSnapshot | null =
+    null;
+  @property({ attribute: false }) isReplay = false;
   @state() private showManifest = false;
   @state() private copied = false;
+  @state() private copiedCLI: string | null = null;
   @state() private confirmDelete: AXTask | null = null;
   @state() private movingTask: AXTask | null = null;
   @state() private inspectorWidth = loadInspectorWidth();
@@ -176,6 +187,11 @@ export class AxTaskInspector extends LitElement {
   @state() private a2aSuspendAfter = false;
   @state() private a2aSending = false;
   @state() private a2aLastResult: A2APromptResult | null = null;
+  @state() private snapOpenPath: string | null = null;
+  @state() private snapLoading = false;
+  @state() private snapFiles: string[] = [];
+  @state() private snapPreviews: Record<string, string> = {};
+  @state() private snapSelectedFile: string | null = null;
   private offStore: (() => void) | null = null;
 
   override connectedCallback(): void {
@@ -233,6 +249,128 @@ export class AxTaskInspector extends LitElement {
     await navigator.clipboard.writeText(manifest);
     this.copied = true;
     setTimeout(() => (this.copied = false), 1400);
+  }
+
+  private async copyCLI(id: string, cmd: string): Promise<void> {
+    await navigator.clipboard.writeText(cmd);
+    this.copiedCLI = id;
+    setTimeout(() => {
+      if (this.copiedCLI === id) this.copiedCLI = null;
+    }, 1400);
+  }
+
+  private async toggleInlineSnapshot(snap: WorkspaceSnapshot): Promise<void> {
+    if (this.snapOpenPath === snap.path) {
+      this.snapOpenPath = null;
+      return;
+    }
+    this.snapOpenPath = snap.path;
+    this.snapLoading = true;
+    this.snapFiles = [];
+    this.snapPreviews = {};
+    this.snapSelectedFile = null;
+    const res = await store.inspectSnapshot(snap);
+    if (this.snapOpenPath === snap.path) {
+      this.snapFiles = res.files;
+      this.snapPreviews = res.previews;
+      this.snapSelectedFile =
+        res.files.find((f) =>
+          /DECISION|REPORT|review|output|audit|migrated/i.test(f),
+        ) ??
+        res.files[0] ??
+        null;
+      this.snapLoading = false;
+    }
+  }
+
+  private renderInlineSnapshot(snap: WorkspaceSnapshot | null) {
+    if (!snap) return nothing;
+    const isOpen = this.snapOpenPath === snap.path;
+    const formatBytes = (b: number) =>
+      b >= 1024 * 1024
+        ? `${(b / (1024 * 1024)).toFixed(1)} MB`
+        : b >= 1024
+          ? `${(b / 1024).toFixed(1)} KB`
+          : `${b} B`;
+    const content = this.snapSelectedFile
+      ? this.snapPreviews[this.snapSelectedFile]
+      : undefined;
+
+    return html`
+      <section
+        class="inspector-section"
+        aria-label="Correlated workspace snapshot"
+      >
+        <div class="row" style="margin-bottom:6px">
+          <h4 style="margin:0">Workspace Snapshot</h4>
+          <span class="spacer"></span>
+          <button
+            type="button"
+            class="btn small"
+            @click=${() => void this.toggleInlineSnapshot(snap)}
+          >
+            ${icon("save", 12, { color: "var(--teal)" })}
+            ${isOpen ? "Hide Files" : "Inspect Files"}
+          </button>
+        </div>
+        <div class="caption faint mono ellipsis" title=${snap.path}>
+          <bdi dir="ltr">${snap.name}.tar.gz</bdi> ·
+          ${formatBytes(snap.sizeBytes)}
+          ${snap.updatedAt ? ` · ${snap.updatedAt}` : ""}
+        </div>
+        ${
+          isOpen
+            ? this.snapLoading
+              ? html`<div class="caption faint" style="margin-top:8px">
+                  Reading archive contents…
+                </div>`
+              : this.snapFiles.length === 0
+                ? html`<div class="caption faint" style="margin-top:8px">
+                    No readable files in snapshot archive.
+                  </div>`
+                : html`
+                    <div class="inline-snap-box">
+                      <div
+                        class="inline-snap-files"
+                        role="listbox"
+                        aria-label="Snapshot files"
+                      >
+                        ${this.snapFiles.map(
+                          (f) => html`
+                            <button
+                              type="button"
+                              class="inline-snap-file ${
+                                f === this.snapSelectedFile ? "active" : ""
+                              }"
+                              role="option"
+                              aria-selected=${
+                                f === this.snapSelectedFile ? "true" : "false"
+                              }
+                              @click=${() => (this.snapSelectedFile = f)}
+                            >
+                              <bdi dir="ltr">${f}</bdi>
+                            </button>
+                          `,
+                        )}
+                      </div>
+                      ${
+                        this.snapSelectedFile
+                          ? html`
+                              <pre
+                                class="inline-snap-preview mono selectable"
+                                tabindex="0"
+                                aria-label="Snapshot file preview"
+                              >
+${content ?? "(binary or > 32 KB file)"}</pre>
+                            `
+                          : nothing
+                      }
+                    </div>
+                  `
+            : nothing
+        }
+      </section>
+    `;
   }
 
   private maybeProbeAgentCard(t: AXTask | null): void {
@@ -511,10 +649,27 @@ export class AxTaskInspector extends LitElement {
 
   override render() {
     const s = store.state;
-    const t =
-      this.task ?? s.tasks.find((x) => x.id === s.selectedTaskID) ?? null;
-    this.maybeProbeAgentCard(t);
-    const detail = t ? s.details[t.id] : undefined;
+    const liveTask = s.tasks.find((x) => x.id === s.selectedTaskID) ?? null;
+    const t = this.task ?? liveTask;
+    const isHistoricalReplay = Boolean(
+      this.isReplay &&
+      this.task &&
+      !s.tasks.some((x) => x.id === this.task!.id),
+    );
+    this.maybeProbeAgentCard(isHistoricalReplay ? null : t);
+    const detail = t
+      ? (s.details[t.id] ?? this.replayDetail ?? undefined)
+      : undefined;
+    const matchedSnapshot = t
+      ? (this.replaySnapshot ?? matchSnapshotForTask(t, s.snapshots))
+      : null;
+    const cliCommands = t
+      ? buildTaskCLICommands(
+          t,
+          store.scopeFor(s.context, t.atespace),
+          store.envFor(s.context),
+        )
+      : [];
 
     const fields: [string, string | undefined][] = t
       ? [
@@ -624,21 +779,69 @@ export class AxTaskInspector extends LitElement {
                     ${this.renderLifecycle(t.phase, detail?.conditions ?? [])}
 
                     <div class="row" style="flex-wrap:wrap">
-                      ${actionsForTask(
-                        t,
-                        () => (this.confirmDelete = t),
-                        () => (this.movingTask = t),
-                      ).map(
-                        (a) => html`
-                          <button
-                            class="btn small ${a.danger ? "danger" : ""}"
-                            @click=${a.run}
-                          >
-                            ${icon(a.iconName, 12)} ${a.label.replace("…", "")}
-                          </button>
-                        `,
-                      )}
+                      ${
+                        !isHistoricalReplay
+                          ? actionsForTask(
+                              t,
+                              () => (this.confirmDelete = t),
+                              () => (this.movingTask = t),
+                            ).map(
+                              (a) => html`
+                                <button
+                                  class="btn small ${a.danger ? "danger" : ""}"
+                                  @click=${a.run}
+                                >
+                                  ${icon(a.iconName, 12)}
+                                  ${a.label.replace("…", "")}
+                                </button>
+                              `,
+                            )
+                          : html`<span class="caption faint"
+                              >Recorded trace node (task no longer live on
+                              cluster)</span
+                            >`
+                      }
                     </div>
+
+                    ${
+                      cliCommands.length > 0
+                        ? html`
+                            <section
+                              class="inspector-section"
+                              aria-label="Copy ax CLI commands"
+                            >
+                              <h4>CLI</h4>
+                              <div class="row cli-copy-row">
+                                ${cliCommands.map(
+                                  (c) => html`
+                                    <button
+                                      type="button"
+                                      class="btn small ghost mono"
+                                      title="Copy: ${c.command}"
+                                      aria-label="Copy ${c.label} command"
+                                      @click=${() =>
+                                        void this.copyCLI(c.id, c.command)}
+                                    >
+                                      ${icon(
+                                        this.copiedCLI === c.id
+                                          ? "check"
+                                          : "copy",
+                                        11,
+                                      )}
+                                      ${
+                                        this.copiedCLI === c.id
+                                          ? "Copied"
+                                          : c.label
+                                      }
+                                    </button>
+                                  `,
+                                )}
+                              </div>
+                            </section>
+                          `
+                        : nothing
+                    }
+                    ${this.renderInlineSnapshot(matchedSnapshot)}
 
                     <section class="inspector-section">
                       <h4>Sandbox</h4>
@@ -905,6 +1108,48 @@ export class AxTaskInspector extends LitElement {
         display: flex;
         gap: 9px;
         align-items: flex-start;
+      }
+      .cli-copy-row {
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .inline-snap-box {
+        margin-top: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .inline-snap-files {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+      .inline-snap-file {
+        border: 1px solid var(--border);
+        background: var(--surface-container-low);
+        color: var(--on-surface);
+        border-radius: var(--radius-s);
+        padding: 2px 7px;
+        font-size: 11px;
+        font-family: var(--font-mono);
+        cursor: pointer;
+      }
+      .inline-snap-file.active {
+        border-color: var(--primary);
+        background: var(--accent-soft);
+      }
+      .inline-snap-preview {
+        margin: 0;
+        padding: 8px 10px;
+        border-radius: var(--radius-s);
+        background: var(--surface-container);
+        border: 1px solid var(--border);
+        font-size: 11.5px;
+        line-height: 1.45;
+        max-height: 220px;
+        overflow: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
       }
       .section-toggle {
         display: inline-flex;

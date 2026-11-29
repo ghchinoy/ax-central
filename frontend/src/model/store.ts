@@ -78,6 +78,14 @@ export interface WorkspaceSnapshot {
   updatedAt: string;
 }
 
+export interface SnapshotPointer {
+  name: string;
+  atespace: string;
+  path: string;
+  sizeBytes: number;
+  updatedAt: string;
+}
+
 export interface DVRFrame {
   date: number;
   label: string;
@@ -85,6 +93,7 @@ export interface DVRFrame {
   tasks: AXTask[];
   workspaces: AXWorkspace[];
   details: Record<string, TaskDetail>;
+  snapshots?: Record<string, SnapshotPointer>;
 }
 
 export interface TraceFileEntry {
@@ -101,6 +110,34 @@ export interface SavedTraceMeta {
   backend: string;
   recorded_at: string;
   frames: number;
+  snapshots?: Record<string, SnapshotPointer>;
+}
+
+export function matchSnapshotForTask(
+  task: Pick<AXTask, "name" | "actor" | "atespace">,
+  liveSnapshots: WorkspaceSnapshot[],
+  frameSnapshots?: Record<string, SnapshotPointer>,
+): WorkspaceSnapshot | null {
+  const candidates = [task.name, task.actor].filter((x): x is string =>
+    Boolean(x),
+  );
+  for (const key of candidates) {
+    const live = liveSnapshots.find(
+      (s) => s.name === key && s.atespace === task.atespace,
+    );
+    if (live) return live;
+  }
+  for (const key of candidates) {
+    const liveAny = liveSnapshots.find((s) => s.name === key);
+    if (liveAny) return liveAny;
+  }
+  if (frameSnapshots) {
+    for (const key of candidates) {
+      const ptr = frameSnapshots[key];
+      if (ptr) return ptr;
+    }
+  }
+  return null;
 }
 
 export function serializeDVRFramesToJSONL(
@@ -122,6 +159,9 @@ export function serializeDVRFramesToJSONL(
       tasks: f.tasks,
       workspaces: f.workspaces,
       details: f.details,
+      ...(f.snapshots && Object.keys(f.snapshots).length > 0
+        ? { snapshots: f.snapshots }
+        : {}),
     }),
   );
   return [header, ...lines].join("\n") + "\n";
@@ -143,21 +183,33 @@ export function parseTraceJSONLToFrames(text: string): DVRFrame[] {
   if (rawEvents.length === 0) return [];
 
   // Lossless AX Central saved DVR session format (dvr.meta + dvr.frame records)
+  const metaRec = rawEvents.find((ev) => ev.kind === "dvr.meta");
+  const metaSnapshots =
+    metaRec?.snapshots && typeof metaRec.snapshots === "object"
+      ? (metaRec.snapshots as Record<string, SnapshotPointer>)
+      : undefined;
   const dvrRecords = rawEvents.filter((ev) => ev.kind === "dvr.frame");
   if (dvrRecords.length > 0) {
-    return dvrRecords.map((ev, idx) => ({
-      date: Number(ev.date) || Math.round((Number(ev.t) || idx) * 1000),
-      label: String(ev.label ?? `#${idx + 1}`),
-      note: ev.note ? String(ev.note) : undefined,
-      tasks: Array.isArray(ev.tasks) ? (ev.tasks as AXTask[]) : [],
-      workspaces: Array.isArray(ev.workspaces)
-        ? (ev.workspaces as AXWorkspace[])
-        : [],
-      details:
-        ev.details && typeof ev.details === "object"
-          ? (ev.details as Record<string, TaskDetail>)
-          : {},
-    }));
+    return dvrRecords.map((ev, idx) => {
+      const frameSnaps =
+        ev.snapshots && typeof ev.snapshots === "object"
+          ? (ev.snapshots as Record<string, SnapshotPointer>)
+          : metaSnapshots;
+      return {
+        date: Number(ev.date) || Math.round((Number(ev.t) || idx) * 1000),
+        label: String(ev.label ?? `#${idx + 1}`),
+        note: ev.note ? String(ev.note) : undefined,
+        tasks: Array.isArray(ev.tasks) ? (ev.tasks as AXTask[]) : [],
+        workspaces: Array.isArray(ev.workspaces)
+          ? (ev.workspaces as AXWorkspace[])
+          : [],
+        details:
+          ev.details && typeof ev.details === "object"
+            ? (ev.details as Record<string, TaskDetail>)
+            : {},
+        ...(frameSnaps ? { snapshots: frameSnaps } : {}),
+      };
+    });
   }
 
   const t0 = Number(rawEvents[0]?.t) || 0;
@@ -974,6 +1026,16 @@ export class Store extends EventTarget {
               ? `Running: ${runningNames.join(", ")}`
               : `${tasks.length} task${tasks.length === 1 ? "" : "s"} suspended`;
         const tStr = new Date(now).toTimeString().slice(0, 8);
+        const frameSnapshots: Record<string, SnapshotPointer> = {};
+        for (const sn of snapshots) {
+          frameSnapshots[sn.name] = {
+            name: sn.name,
+            atespace: sn.atespace,
+            path: sn.path,
+            sizeBytes: sn.sizeBytes,
+            updatedAt: sn.updatedAt,
+          };
+        }
         dvrFrames = [
           ...dvrFrames,
           {
@@ -983,6 +1045,9 @@ export class Store extends EventTarget {
             tasks: tasks.map((t) => ({ ...t })),
             workspaces,
             details: { ...details },
+            ...(Object.keys(frameSnapshots).length > 0
+              ? { snapshots: frameSnapshots }
+              : {}),
           },
         ].slice(-120);
       }
@@ -1183,11 +1248,24 @@ export class Store extends EventTarget {
         : this.state.context === "local-podman"
           ? "substrate-local:podman"
           : "kubernetes";
+    const snapPointers: Record<string, SnapshotPointer> = {};
+    for (const sn of this.state.snapshots) {
+      snapPointers[sn.name] = {
+        name: sn.name,
+        atespace: sn.atespace,
+        path: sn.path,
+        sizeBytes: sn.sizeBytes,
+        updatedAt: sn.updatedAt,
+      };
+    }
     const jsonl = serializeDVRFramesToJSONL(frames, {
       context: this.state.context || "local",
       atespace: this.state.atespace || "default",
       backend,
       recorded_at: new Date().toISOString(),
+      ...(Object.keys(snapPointers).length > 0
+        ? { snapshots: snapPointers }
+        : {}),
     });
     const r = await window.studio.run({
       program: "/bin/sh",
