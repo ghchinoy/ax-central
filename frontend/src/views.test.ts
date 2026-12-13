@@ -50,6 +50,7 @@ import {
 import {
   buildTaskCLICommands,
   isSafeResourceName,
+  isValidWorkerHost,
   parseContexts,
   parseTaskYAML,
   parseTasks,
@@ -2271,5 +2272,72 @@ describe("Luminous 0.15–0.19 patterns & WCAG 2 A/AA in ax-central", () => {
       await (designerEl as unknown as { updateComplete: Promise<boolean> })
         .updateComplete;
     }
+  });
+
+  it("validates workerIP in a2aTargetFor and trace loading", () => {
+    // Valid worker hosts
+    expect(isValidWorkerHost("10.0.0.4")).toBe(true);
+    expect(isValidWorkerHost("127.0.0.1:8080")).toBe(true);
+    expect(isValidWorkerHost("[::1]:8080")).toBe(true);
+    expect(isValidWorkerHost("::1")).toBe(true);
+    expect(isValidWorkerHost("worker-1.internal:9000")).toBe(true);
+
+    // Malicious or malformed worker hosts
+    expect(isValidWorkerHost("")).toBe(false);
+    expect(isValidWorkerHost("127.0.0.1:8080/canary#")).toBe(false);
+    expect(isValidWorkerHost("127.0.0.1:8080/admin")).toBe(false);
+    expect(isValidWorkerHost("127.0.0.1:8080?x=1")).toBe(false);
+    expect(isValidWorkerHost("127.0.0.1:8080#frag")).toBe(false);
+    expect(isValidWorkerHost("user@127.0.0.1:8080")).toBe(false);
+    expect(isValidWorkerHost("127.0.0.1 8080")).toBe(false);
+    expect(isValidWorkerHost("http://127.0.0.1:8080")).toBe(false);
+    expect(isValidWorkerHost("999.999.999.999")).toBe(false);
+    expect(isValidWorkerHost("127.0.0.1:99999")).toBe(false);
+
+    // a2aTargetFor forwards valid workerIP and drops invalid workerIP
+    store.set({ context: "kind-ax-local", atespace: "default" });
+    const validTarget = store.a2aTargetFor({
+      id: "default/worker-ok",
+      name: "worker-ok",
+      atespace: "default",
+      phase: "running",
+      workerIP: "10.244.0.12:8080",
+      age: "1m",
+    });
+    expect(validTarget.endpoint).toBe("10.244.0.12:8080");
+
+    const badTarget = store.a2aTargetFor({
+      id: "default/worker-bad",
+      name: "worker-bad",
+      atespace: "default",
+      phase: "running",
+      workerIP: "127.0.0.1:8080/canary-internal#",
+      age: "1m",
+    });
+    expect(badTarget.endpoint).toBe("");
+
+    // Trace JSONL loading rejects malicious ev.workerIP while keeping valid ones
+    const trace = [
+      JSON.stringify({
+        t: 1,
+        kind: "node.ready",
+        id: "agent-good",
+        workerIP: "10.0.0.5:8080",
+      }),
+      JSON.stringify({
+        t: 2,
+        kind: "node.ready",
+        id: "agent-bad",
+        workerIP: "127.0.0.1:8080/canary#",
+      }),
+    ].join("\n");
+    const frames = parseTraceJSONLToFrames(trace);
+    const last = frames[frames.length - 1]!;
+    expect(last.tasks.find((t) => t.name === "agent-good")?.workerIP).toBe(
+      "10.0.0.5:8080",
+    );
+    expect(
+      last.tasks.find((t) => t.name === "agent-bad")?.workerIP,
+    ).toBeUndefined();
   });
 });

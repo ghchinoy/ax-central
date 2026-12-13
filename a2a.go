@@ -20,12 +20,22 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
+
+var a2aHTTPClient = &http.Client{
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 // A2ASkill describes a capability declared in an agent's /.well-known/agent-card.json.
 type A2ASkill struct {
@@ -81,15 +91,89 @@ func randomTraceHex(nBytes int) string {
 	return hex.EncodeToString(b)
 }
 
-func normalizeHTTPBase(endpoint string) string {
+func isValidHostname(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := range len(label) {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func normalizeHTTPBase(endpoint string) (string, error) {
 	ep := strings.TrimSpace(endpoint)
 	if ep == "" {
-		return ""
+		return "", nil
 	}
-	if !strings.HasPrefix(ep, "http://") && !strings.HasPrefix(ep, "https://") {
-		ep = "http://" + ep
+	if strings.ContainsAny(ep, " \t\r\n?#\\") {
+		return "", errors.New("invalid A2A endpoint: must be a bare http/https origin without query, fragment, or whitespace")
 	}
-	return strings.TrimRight(ep, "/")
+	raw := ep
+	if !strings.Contains(raw, "://") {
+		if ip := net.ParseIP(raw); ip != nil && strings.Contains(raw, ":") {
+			raw = "[" + raw + "]"
+		}
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid A2A endpoint URL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("invalid A2A endpoint scheme %q: only http and https are allowed", u.Scheme)
+	}
+	if u.User != nil {
+		return "", errors.New("invalid A2A endpoint: userinfo is not allowed")
+	}
+	if u.Opaque != "" {
+		return "", errors.New("invalid A2A endpoint: missing host")
+	}
+	if u.RawPath != "" || (u.Path != "" && u.Path != "/") {
+		return "", errors.New("invalid A2A endpoint: path is not allowed")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return "", errors.New("invalid A2A endpoint: query string is not allowed")
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		return "", errors.New("invalid A2A endpoint: fragment is not allowed")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return "", errors.New("invalid A2A endpoint: hostname is required")
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return "", errors.New("invalid A2A endpoint: empty port")
+	}
+	if net.ParseIP(host) == nil && !isValidHostname(host) {
+		return "", fmt.Errorf("invalid A2A endpoint host %q", host)
+	}
+	if port := u.Port(); port != "" {
+		for i := range len(port) {
+			if port[i] < '0' || port[i] > '9' {
+				return "", fmt.Errorf("invalid A2A endpoint port %q", port)
+			}
+		}
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return "", fmt.Errorf("invalid A2A endpoint port %q", port)
+		}
+	}
+	return u.Scheme + "://" + u.Host, nil
 }
 
 func parseAgentCardPayload(body []byte) AgentCardResult {
@@ -184,7 +268,10 @@ func extractA2AReplyText(body []byte) string {
 
 // ProbeAgentCard fetches /.well-known/agent-card.json via direct/atenet-router HTTP or `ax ssh` fallback.
 func (a *App) ProbeAgentCard(req A2ATargetRequest) AgentCardResult {
-	base := normalizeHTTPBase(req.Endpoint)
+	base, err := normalizeHTTPBase(req.Endpoint)
+	if err != nil {
+		return AgentCardResult{Available: false, Error: err.Error()}
+	}
 	if base != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
@@ -193,8 +280,15 @@ func (a *App) ProbeAgentCard(req A2ATargetRequest) AgentCardResult {
 			if req.TargetActor != "" {
 				httpReq.Header.Set("ate-target-actor", req.TargetActor)
 			}
-			resp, doErr := http.DefaultClient.Do(httpReq)
+			resp, doErr := a2aHTTPClient.Do(httpReq)
 			if doErr == nil {
+				if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+					_ = resp.Body.Close()
+					return AgentCardResult{
+						Available: false,
+						Error:     fmt.Sprintf("HTTP %d redirect refused", resp.StatusCode),
+					}
+				}
 				body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 				_ = resp.Body.Close()
 				if resp.StatusCode == http.StatusOK {
@@ -262,7 +356,15 @@ func (a *App) SendA2APrompt(req A2APromptRequest) A2APromptResult {
 		return A2APromptResult{OK: false, TraceID: traceID, ContextID: ctxID, Error: err.Error()}
 	}
 
-	base := normalizeHTTPBase(req.Endpoint)
+	base, err := normalizeHTTPBase(req.Endpoint)
+	if err != nil {
+		return A2APromptResult{
+			OK:        false,
+			TraceID:   traceID,
+			ContextID: ctxID,
+			Error:     err.Error(),
+		}
+	}
 	if base != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
@@ -273,8 +375,17 @@ func (a *App) SendA2APrompt(req A2APromptRequest) A2APromptResult {
 			if req.TargetActor != "" {
 				httpReq.Header.Set("ate-target-actor", req.TargetActor)
 			}
-			resp, doErr := http.DefaultClient.Do(httpReq)
+			resp, doErr := a2aHTTPClient.Do(httpReq)
 			if doErr == nil {
+				if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+					_ = resp.Body.Close()
+					return A2APromptResult{
+						OK:        false,
+						TraceID:   traceID,
+						ContextID: ctxID,
+						Error:     fmt.Sprintf("HTTP %d redirect refused", resp.StatusCode),
+					}
+				}
 				body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
 				_ = resp.Body.Close()
 				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -294,12 +405,20 @@ func (a *App) SendA2APrompt(req A2APromptRequest) A2APromptResult {
 						}(),
 					}
 				}
+				if json.Valid(body) {
+					return A2APromptResult{
+						OK:        false,
+						TraceID:   traceID,
+						ContextID: ctxID,
+						RawJSON:   string(body),
+						Error:     fmt.Sprintf("HTTP %d: %s", resp.StatusCode, extractA2AReplyText(body)),
+					}
+				}
 				return A2APromptResult{
 					OK:        false,
 					TraceID:   traceID,
 					ContextID: ctxID,
-					RawJSON:   string(body),
-					Error:     fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))),
+					Error:     fmt.Sprintf("HTTP %d", resp.StatusCode),
 				}
 			}
 		}
