@@ -35,6 +35,7 @@ import {
   errorSummary,
   isLocalContext,
   isSafeResourceName,
+  isValidWorkerHost,
   parseContexts,
   parseGatewayYAML,
   parseGateways,
@@ -199,7 +200,15 @@ export function parseTraceJSONLToFrames(text: string): DVRFrame[] {
         date: Number(ev.date) || Math.round((Number(ev.t) || idx) * 1000),
         label: String(ev.label ?? `#${idx + 1}`),
         note: ev.note ? String(ev.note) : undefined,
-        tasks: Array.isArray(ev.tasks) ? (ev.tasks as AXTask[]) : [],
+        tasks: Array.isArray(ev.tasks)
+          ? (ev.tasks as AXTask[]).map((t) => ({
+              ...t,
+              workerIP:
+                typeof t.workerIP === "string" && isValidWorkerHost(t.workerIP)
+                  ? t.workerIP
+                  : undefined,
+            }))
+          : [],
         workspaces: Array.isArray(ev.workspaces)
           ? (ev.workspaces as AXWorkspace[])
           : [],
@@ -299,7 +308,9 @@ export function parseTraceJSONLToFrames(text: string): DVRFrame[] {
       const tk = ensureTask(id, role);
       tk.phase =
         kind === "node.ready" ? "running" : toPhase(String(ev.phase ?? ""));
-      if (typeof ev.workerIP === "string") tk.workerIP = ev.workerIP;
+      if (typeof ev.workerIP === "string" && isValidWorkerHost(ev.workerIP)) {
+        tk.workerIP = ev.workerIP;
+      }
       pushFrame(tSec, label || `${id} → ${tk.phase}`);
     } else if (kind === "node.remove" && id) {
       tasksMap.delete(id);
@@ -1374,7 +1385,9 @@ export class Store extends EventTarget {
     const ctx = this.state.context;
     const env = this.envFor(ctx);
     const routerAddr = env?.ATENET_ROUTER_ADDR ?? "";
-    const endpoint = routerAddr || (t.workerIP ? `${t.workerIP}` : "");
+    const workerEndpoint =
+      t.workerIP && isValidWorkerHost(t.workerIP) ? t.workerIP : "";
+    const endpoint = routerAddr || workerEndpoint;
     const actorName = t.actor || t.name;
     return {
       endpoint,

@@ -500,6 +500,73 @@ export function isSafeResourceName(s: string): boolean {
   return !s.startsWith("-") && SAFE_RESOURCE_RE.test(s);
 }
 
+const VALID_IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+const VALID_HOSTNAME_RE =
+  /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+
+function isValidPort(port: string): boolean {
+  if (!/^\d{1,5}$/.test(port)) return false;
+  const n = Number(port);
+  return n >= 1 && n <= 65535;
+}
+
+function isValidIPv4(host: string): boolean {
+  const m = VALID_IPV4_RE.exec(host);
+  if (!m) return false;
+  return m.slice(1).every((oct) => {
+    const n = Number(oct);
+    return n >= 0 && n <= 255;
+  });
+}
+
+function isValidIPv6(host: string): boolean {
+  if (!host.includes(":") || !/^[0-9a-fA-F:.]+$/.test(host)) return false;
+  const dbl = host.split("::");
+  if (dbl.length > 2) return false;
+  const parts = host.split(":").filter((p) => p.length > 0);
+  if (dbl.length === 1 && parts.length !== 8) return false;
+  if (dbl.length === 2 && parts.length > 7) return false;
+  return parts.every((p, idx) =>
+    idx === parts.length - 1 && p.includes(".")
+      ? isValidIPv4(p)
+      : /^[0-9a-fA-F]{1,4}$/.test(p),
+  );
+}
+
+/**
+ * Returns true if value is a valid bare IPv4, bracketed/bare IPv6, or hostname
+ * with optional numeric port, rejecting '/', '?', '#', '@', '\', and whitespace.
+ */
+export function isValidWorkerHost(value: string): boolean {
+  if (!value || /[\s/?#@\\]/.test(value)) return false;
+
+  // Bracketed IPv6 with optional :port
+  if (value.startsWith("[")) {
+    const m = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(value);
+    if (!m?.[1]) return false;
+    if (m[2] !== undefined && !isValidPort(m[2])) return false;
+    return isValidIPv6(m[1]);
+  }
+
+  // Bare IPv6 without port (contains multiple colons)
+  const firstColon = value.indexOf(":");
+  const lastColon = value.lastIndexOf(":");
+  if (firstColon !== -1 && firstColon !== lastColon) {
+    return isValidIPv6(value);
+  }
+
+  let host = value;
+  if (firstColon !== -1) {
+    host = value.slice(0, firstColon);
+    const port = value.slice(firstColon + 1);
+    if (!isValidPort(port)) return false;
+  }
+
+  if (!host || host.length > 253) return false;
+  if (/^\d+(?:\.\d+)*$/.test(host)) return isValidIPv4(host);
+  return VALID_HOSTNAME_RE.test(host);
+}
+
 export interface TaskCLICommand {
   id: "ssh" | "describe" | "toggle";
   label: string;
