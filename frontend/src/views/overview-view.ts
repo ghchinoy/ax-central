@@ -174,6 +174,8 @@ export class AxTaskInspector extends LitElement {
     null;
   @property({ attribute: false }) isReplay = false;
   @state() private showManifest = false;
+  @state() private manifestLoading = false;
+  @state() private manifestError: string | null = null;
   @state() private copied = false;
   @state() private copiedCLI: string | null = null;
   @state() private confirmDelete: AXTask | null = null;
@@ -193,6 +195,7 @@ export class AxTaskInspector extends LitElement {
   @state() private snapPreviews: Record<string, string> = {};
   @state() private snapSelectedFile: string | null = null;
   private offStore: (() => void) | null = null;
+  private lastInspectedTaskID = "";
 
   override connectedCallback(): void {
     super.connectedCallback();
@@ -203,6 +206,30 @@ export class AxTaskInspector extends LitElement {
   override disconnectedCallback(): void {
     super.disconnectedCallback();
     this.offStore?.();
+  }
+
+  private resolveActiveTask(): AXTask | null {
+    return (
+      this.task ??
+      store.state.tasks.find((x) => x.id === store.state.selectedTaskID) ??
+      null
+    );
+  }
+
+  override willUpdate(): void {
+    const active = this.resolveActiveTask();
+    const nextID = active?.id ?? "";
+    if (nextID !== this.lastInspectedTaskID) {
+      this.lastInspectedTaskID = nextID;
+      this.manifestError = null;
+      this.manifestLoading = false;
+      if (this.showManifest && active && !this.isReplay) {
+        const existing = store.state.details[active.id]?.manifest;
+        if (!existing) {
+          void this.ensureTaskManifest(active);
+        }
+      }
+    }
   }
 
   private setInspectorWidth(w: number): void {
@@ -244,9 +271,43 @@ export class AxTaskInspector extends LitElement {
     window.addEventListener("mouseup", up);
   };
 
-  private async copyManifest(manifest?: string): Promise<void> {
-    if (!manifest) return;
-    await navigator.clipboard.writeText(manifest);
+  private async ensureTaskManifest(t: AXTask): Promise<string | null> {
+    const existing = store.state.details[t.id]?.manifest;
+    if (existing) {
+      this.manifestError = null;
+      return existing;
+    }
+    this.manifestLoading = true;
+    this.manifestError = null;
+    try {
+      const yaml = await store.loadManifest("task", t.name);
+      if (this.resolveActiveTask()?.id === t.id) {
+        this.manifestLoading = false;
+      }
+      return yaml;
+    } catch (err) {
+      if (this.resolveActiveTask()?.id === t.id) {
+        this.manifestError = err instanceof Error ? err.message : String(err);
+        this.manifestLoading = false;
+      }
+      return null;
+    }
+  }
+
+  private toggleManifest(t: AXTask, detail?: TaskDetail): void {
+    this.showManifest = !this.showManifest;
+    if (this.showManifest && !this.isReplay && !detail?.manifest) {
+      void this.ensureTaskManifest(t);
+    }
+  }
+
+  private async copyManifest(t: AXTask, manifest?: string): Promise<void> {
+    let text = manifest;
+    if (!text && !this.isReplay) {
+      text = (await this.ensureTaskManifest(t)) ?? undefined;
+    }
+    if (!text) return;
+    await navigator.clipboard.writeText(text);
     this.copied = true;
     setTimeout(() => (this.copied = false), 1400);
   }
@@ -948,8 +1009,7 @@ ${content ?? "(binary or > 32 KB file)"}</pre>
                       <div class="row">
                         <button
                           class="section-toggle"
-                          @click=${() =>
-                            (this.showManifest = !this.showManifest)}
+                          @click=${() => this.toggleManifest(t, detail)}
                         >
                           ${icon("chevron-right", 13, {
                             className: this.showManifest ? "rot" : "",
@@ -959,9 +1019,10 @@ ${content ?? "(binary or > 32 KB file)"}</pre>
                         <span class="spacer"></span>
                         <button
                           class="btn small ghost"
-                          ?disabled=${!detail?.manifest}
+                          ?disabled=${this.manifestLoading || (this.isReplay && !detail?.manifest)}
                           title="Copy the manifest as YAML"
-                          @click=${() => void this.copyManifest(detail?.manifest)}
+                          @click=${() =>
+                            void this.copyManifest(t, detail?.manifest)}
                         >
                           ${icon(this.copied ? "check" : "copy", 12)}
                           ${this.copied ? "Copied" : "Copy"}
@@ -971,10 +1032,10 @@ ${content ?? "(binary or > 32 KB file)"}</pre>
                         this.showManifest
                           ? html`<div class="manifest selectable">
                               <span class="manifest-text"
-                                >${(detail?.manifest || "loading…").replace(
-                                  /\r/g,
-                                  "",
-                                )}</span
+                                >${(this.manifestError
+                                  ? `Failed to load manifest: ${this.manifestError}`
+                                  : detail?.manifest || "loading…"
+                                ).replace(/\r/g, "")}</span
                               >
                             </div>`
                           : nothing
@@ -1928,6 +1989,8 @@ export class AxOverview extends LitElement {
   @state() private confirmGateway: AXGateway | null = null;
   @state() private confirmModel: AXModel | null = null;
   @state() private activeGateway: AXGateway | null = null;
+  @state() private gatewayManifestLoading = false;
+  @state() private gatewayManifestError: string | null = null;
   @state() private gatewaySecretChecks: Record<string, CredentialSecretStatus> =
     {};
   @state() private probingGatewaySecrets = false;
@@ -2917,6 +2980,27 @@ ${
   private async openGateway(gw: AXGateway): Promise<void> {
     this.activeGateway = gw;
     this.gatewaySecretChecks = {};
+    this.gatewayManifestError = null;
+    if (!gw.manifest) {
+      this.gatewayManifestLoading = true;
+      void store
+        .loadManifest("gateway", gw.name)
+        .then((manifest) => {
+          if (this.activeGateway?.id === gw.id) {
+            this.activeGateway = { ...this.activeGateway, manifest };
+            this.gatewayManifestLoading = false;
+          }
+        })
+        .catch((err: unknown) => {
+          if (this.activeGateway?.id === gw.id) {
+            this.gatewayManifestError =
+              err instanceof Error ? err.message : String(err);
+            this.gatewayManifestLoading = false;
+          }
+        });
+    } else {
+      this.gatewayManifestLoading = false;
+    }
     if (gw.secretRefs.length === 0) {
       this.probingGatewaySecrets = false;
       return;
@@ -3254,13 +3338,16 @@ ${
               : nothing
           }
           ${
-            gw.manifest
+            gw.manifest ||
+            this.gatewayManifestLoading ||
+            this.gatewayManifestError
               ? html`
                   <div class="gw-section">
                     <div class="gw-section-head">
                       <strong>Manifest YAML</strong>
                       <button
                         class="btn small ghost"
+                        ?disabled=${!gw.manifest}
                         @click=${() =>
                           void navigator.clipboard.writeText(gw.manifest ?? "")}
                       >
@@ -3272,7 +3359,11 @@ ${
                       tabindex="0"
                       aria-label="Gateway YAML manifest"
                     >
-${gw.manifest}</pre>
+${
+                        this.gatewayManifestError
+                          ? `Failed to load manifest: ${this.gatewayManifestError}`
+                          : gw.manifest || "loading…"
+                      }</pre>
                   </div>
                 `
               : nothing

@@ -137,13 +137,53 @@ export interface AXTarget {
   kubeconfig?: string;
 }
 
+export interface AXEnvVar {
+  name: string;
+  value: string;
+}
+
+export interface AXCondition {
+  type: string;
+  status: string;
+  reason: string;
+  message: string;
+  updateTime?: string;
+}
+
 export interface AXTaskItem {
   name: string;
   atespace: string;
   state: string;
   actor?: string;
   age: string;
-  manifest: string;
+  workspace?: string;
+  image?: string;
+  command?: string[];
+  env?: AXEnvVar[];
+  targets?: string[];
+  cpu?: string;
+  memory?: string;
+  debug?: boolean;
+  createTime?: string;
+  actorUid?: string;
+  ateActorTemplate?: string;
+  resolvedArgv?: string[];
+  goal?: string;
+  gateway?: string;
+  model?: string;
+  conditions?: AXCondition[];
+  manifest?: string;
+}
+
+export interface AXGitRepo {
+  name: string;
+  repo: string;
+  branch: string;
+}
+
+export interface AXMCPServer {
+  name: string;
+  endpoint: string;
 }
 
 export interface AXWorkspaceItem {
@@ -151,8 +191,12 @@ export interface AXWorkspaceItem {
   atespace: string;
   phase: string;
   gitRepos: number;
-  mcpServers: number;
-  manifest: string;
+  mcpCount?: number;
+  repos?: AXGitRepo[];
+  mcpServers?: AXMCPServer[] | number;
+  files?: string[];
+  setupCommands?: string[];
+  manifest?: string;
 }
 
 export interface AXModelItem {
@@ -162,7 +206,7 @@ export interface AXModelItem {
   modelId: string;
   secretName?: string;
   secretKey?: string;
-  manifest: string;
+  manifest?: string;
 }
 
 export interface AXGatewaySecretRef {
@@ -185,7 +229,15 @@ export interface AXGatewayItem {
   hosts: string[];
   rules: AXGatewayRule[];
   secretRefs?: AXGatewaySecretRef[];
-  manifest: string;
+  manifest?: string;
+}
+
+export type AXResourceKind = "task" | "workspace" | "model" | "gateway";
+
+export interface AXManifestResult {
+  ok: boolean;
+  manifest?: string;
+  error?: string;
 }
 
 export interface AXListSnapshot {
@@ -215,6 +267,11 @@ export interface StudioAPI {
   pipe(req: PipeRequest): Promise<CommandResult>;
   axListScope?(target: AXTarget): Promise<AXListSnapshot>;
   axMutate?(req: AXActionRequest): Promise<AXActionResult>;
+  axGetManifest?(
+    target: AXTarget,
+    kind: AXResourceKind,
+    name: string,
+  ): Promise<AXManifestResult>;
   probeAgentCard(req: A2ATargetRequest): Promise<AgentCardResult>;
   sendA2APrompt(req: A2APromptRequest): Promise<A2APromptResult>;
   stream(req: StreamRequest): Promise<void>;
@@ -244,6 +301,11 @@ interface WailsAppBindings {
   Pipe(req: PipeRequest): Promise<CommandResult>;
   AXListScope?(target: AXTarget): Promise<AXListSnapshot>;
   AXMutate?(req: AXActionRequest): Promise<AXActionResult>;
+  AXGetManifest?(
+    target: AXTarget,
+    kind: AXResourceKind,
+    name: string,
+  ): Promise<AXManifestResult>;
   ProbeAgentCard(req: A2ATargetRequest): Promise<AgentCardResult>;
   SendA2APrompt(req: A2APromptRequest): Promise<A2APromptResult>;
   Stream(req: StreamRequest): Promise<void>;
@@ -301,6 +363,9 @@ function createWailsStudio(
       ? (target) => goApp.AXListScope!(target)
       : undefined,
     axMutate: goApp.AXMutate ? (req) => goApp.AXMutate!(req) : undefined,
+    axGetManifest: goApp.AXGetManifest
+      ? (target, kind, name) => goApp.AXGetManifest!(target, kind, name)
+      : undefined,
     probeAgentCard: (req) => goApp.ProbeAgentCard(req),
     sendA2APrompt: (req) => goApp.SendA2APrompt(req),
     stream: (req) => goApp.Stream(req),

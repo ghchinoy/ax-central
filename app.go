@@ -93,6 +93,15 @@ func (a *App) AXMutate(req AXActionRequest) AXActionResult {
 	return mutateAXResource(ctx, a.axDialer, req)
 }
 
+// AXGetManifest fetches a single resource over direct gRPC and returns its YAML manifest.
+func (a *App) AXGetManifest(target AXTarget, kind string, name string) AXManifestResult {
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return getAXManifest(ctx, a.axDialer, target, kind, name)
+}
+
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 }

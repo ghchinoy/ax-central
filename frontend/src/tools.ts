@@ -177,6 +177,14 @@ export const TOOLS: ToolDef[] = [
         throw new ToolError(`Task "${name}" not found in ${s.atespace}.`);
       }
       const detail = s.details[task.id];
+      let manifest = detail?.manifest ?? "";
+      if (!manifest) {
+        try {
+          manifest = await ctx.store.loadManifest("task", task.name);
+        } catch {
+          manifest = "";
+        }
+      }
       return {
         result: {
           id: task.id,
@@ -193,7 +201,7 @@ export const TOOLS: ToolDef[] = [
           memory: detail?.memory ?? null,
           debug: detail?.debug ?? false,
           conditions: detail?.conditions ?? [],
-          manifest: detail?.manifest ?? "",
+          manifest,
         },
       };
     },
