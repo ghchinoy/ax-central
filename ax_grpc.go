@@ -17,8 +17,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -28,6 +28,9 @@ import (
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"gopkg.in/yaml.v3"
@@ -128,26 +131,54 @@ type AXActionResult struct {
 	Error string `json:"error,omitempty"`
 }
 
-// axDialer serializes per-context dialing so concurrent UI polls never spawn
-// duplicate kubectl port-forward tunnels (adopted from agentexecutor/studio).
+type pooledConn struct {
+	client    v1alpha1.AXClient
+	conn      *grpc.ClientConn
+	cleanup   func()
+	closeOnce sync.Once
+}
+
+func (p *pooledConn) close() {
+	if p == nil {
+		return
+	}
+	p.closeOnce.Do(func() {
+		if p.conn != nil {
+			_ = p.conn.Close()
+		}
+		if p.cleanup != nil {
+			p.cleanup()
+		}
+	})
+}
+
+type inflightDial struct {
+	done chan struct{}
+	pc   *pooledConn
+	err  error
+}
+
+// axDialer pools one *grpc.ClientConn per normalized target key and deduplicates
+// concurrent cache-miss dials via an in-package singleflight waiter.
 type axDialer struct {
-	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	mu         sync.RWMutex
+	conns      map[string]*pooledConn
+	inFlight   map[string]*inflightDial
+	closed     bool
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	dialFn     func(ctx context.Context, srvURL string, target AXTarget) (v1alpha1.AXClient, *grpc.ClientConn, func(), error)
 }
 
 func newAXDialer() *axDialer {
-	return &axDialer{locks: make(map[string]*sync.Mutex)}
-}
-
-func (d *axDialer) lockFor(key string) *sync.Mutex {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	m := d.locks[key]
-	if m == nil {
-		m = &sync.Mutex{}
-		d.locks[key] = m
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	return &axDialer{
+		conns:      make(map[string]*pooledConn),
+		inFlight:   make(map[string]*inflightDial),
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
+		dialFn:     dialAX,
 	}
-	return m
 }
 
 func normalizeServerURL(raw string) string {
@@ -161,32 +192,167 @@ func normalizeServerURL(raw string) string {
 	return s
 }
 
+func targetKey(srvURL string, target AXTarget) string {
+	if srvURL != "" {
+		return srvURL
+	}
+	return strings.TrimSpace(target.Context) + "|" + strings.TrimSpace(target.Namespace) + "|" + strings.TrimSpace(target.Kubeconfig)
+}
+
 func (d *axDialer) dial(ctx context.Context, target AXTarget) (v1alpha1.AXClient, *grpc.ClientConn, error) {
 	srvURL := normalizeServerURL(target.ServerURL)
-	lockKey := srvURL
-	if lockKey == "" {
-		lockKey = target.Context + "|" + target.Namespace + "|" + target.Kubeconfig
-	}
-	l := d.lockFor(lockKey)
-	l.Lock()
-	defer l.Unlock()
+	key := targetKey(srvURL, target)
 
-	dialCtx, cancel := context.WithTimeout(ctx, grpcDialTimeout)
+	// Fast path: read-lock lookup for an existing healthy pooled connection.
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return nil, nil, errors.New("ax dialer closed")
+	}
+	pc := d.conns[key]
+	d.mu.RUnlock()
+	if pc != nil && pc.conn.GetState() != connectivity.Shutdown {
+		return pc.client, pc.conn, nil
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	// Slow path: re-check pool, join any in-flight dial, or start one without
+	// holding d.mu across network I/O.
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, nil, errors.New("ax dialer closed")
+	}
+	var stale *pooledConn
+	if existing := d.conns[key]; existing != nil {
+		if existing.conn.GetState() != connectivity.Shutdown {
+			d.mu.Unlock()
+			return existing.client, existing.conn, nil
+		}
+		stale = existing
+		delete(d.conns, key)
+	}
+
+	call, waiting := d.inFlight[key]
+	if !waiting {
+		call = &inflightDial{done: make(chan struct{})}
+		d.inFlight[key] = call
+		dialFn := d.dialFn
+		if dialFn == nil {
+			dialFn = dialAX
+		}
+		baseCtx := d.baseCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		go d.runDial(baseCtx, dialFn, key, srvURL, target, call)
+	}
+	d.mu.Unlock()
+
+	if stale != nil {
+		stale.close()
+	}
+
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return nil, nil, call.err
+		}
+		return call.pc.client, call.pc.conn, nil
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+}
+
+func (d *axDialer) runDial(
+	baseCtx context.Context,
+	dialFn func(ctx context.Context, srvURL string, target AXTarget) (v1alpha1.AXClient, *grpc.ClientConn, func(), error),
+	key, srvURL string,
+	target AXTarget,
+	call *inflightDial,
+) {
+	dialCtx, cancel := context.WithTimeout(baseCtx, grpcDialTimeout)
 	defer cancel()
 
-	if target.Kubeconfig != "" && srvURL == "" {
-		prev, had := os.LookupEnv("KUBECONFIG")
-		_ = os.Setenv("KUBECONFIG", target.Kubeconfig)
-		defer func() {
-			if had {
-				_ = os.Setenv("KUBECONFIG", prev)
-			} else {
-				_ = os.Unsetenv("KUBECONFIG")
-			}
-		}()
+	client, conn, cleanup, err := dialFn(dialCtx, srvURL, target)
+
+	var pc *pooledConn
+	var toClose *pooledConn
+	if err == nil {
+		pc = &pooledConn{client: client, conn: conn, cleanup: cleanup}
 	}
 
-	return dialAX(dialCtx, srvURL, target)
+	d.mu.Lock()
+	delete(d.inFlight, key)
+	if err == nil {
+		if d.closed {
+			toClose = pc
+			pc = nil
+			err = errors.New("ax dialer closed")
+		} else {
+			if old := d.conns[key]; old != nil {
+				toClose = old
+			}
+			d.conns[key] = pc
+		}
+	}
+	call.pc = pc
+	call.err = err
+	close(call.done)
+	d.mu.Unlock()
+
+	if toClose != nil {
+		toClose.close()
+	}
+}
+
+// invalidate evicts and closes the pooled connection for key only if it still
+// points to conn, avoiding eviction of a newer replacement connection.
+func (d *axDialer) invalidate(key string, conn *grpc.ClientConn) {
+	if conn == nil {
+		return
+	}
+	d.mu.Lock()
+	var evicted *pooledConn
+	if cur := d.conns[key]; cur != nil && cur.conn == conn {
+		evicted = cur
+		delete(d.conns, key)
+	}
+	d.mu.Unlock()
+	if evicted != nil {
+		evicted.close()
+	}
+}
+
+// Close drains the connection pool, cancels any in-flight dials, and closes every
+// pooled *grpc.ClientConn.
+func (d *axDialer) Close() {
+	d.mu.Lock()
+	d.closed = true
+	toClose := make([]*pooledConn, 0, len(d.conns))
+	for k, pc := range d.conns {
+		toClose = append(toClose, pc)
+		delete(d.conns, k)
+	}
+	cancel := d.baseCancel
+	d.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	for _, pc := range toClose {
+		pc.close()
+	}
+}
+
+func shouldInvalidateConn(conn *grpc.ClientConn, err error) bool {
+	if conn != nil && conn.GetState() == connectivity.Shutdown {
+		return true
+	}
+	return err != nil && status.Code(err) == codes.Unavailable
 }
 
 func protoToYAML(msg proto.Message) string {
@@ -305,12 +471,12 @@ func listAXScope(ctx context.Context, dialer *axDialer, target AXTarget) AXListS
 		ates = "default"
 	}
 
+	key := targetKey(normalizeServerURL(target.ServerURL), target)
 	c, conn, err := dialer.dial(ctx, target)
 	if err != nil {
 		snap.Error = err.Error()
 		return snap
 	}
-	defer func() { _ = conn.Close() }()
 
 	callCtx, cancel := context.WithTimeout(ctx, grpcCallTimeout)
 	defer cancel()
@@ -324,6 +490,9 @@ func listAXScope(ctx context.Context, dialer *axDialer, target AXTarget) AXListS
 			PageToken: taskToken,
 		})
 		if err != nil {
+			if shouldInvalidateConn(conn, err) {
+				dialer.invalidate(key, conn)
+			}
 			snap.Error = err.Error()
 			return snap
 		}
@@ -363,6 +532,9 @@ func listAXScope(ctx context.Context, dialer *axDialer, target AXTarget) AXListS
 			PageToken: wsToken,
 		})
 		if err != nil {
+			if shouldInvalidateConn(conn, err) {
+				dialer.invalidate(key, conn)
+			}
 			break
 		}
 		for _, w := range resp.GetWorkspaces() {
@@ -401,6 +573,9 @@ func listAXScope(ctx context.Context, dialer *axDialer, target AXTarget) AXListS
 			PageToken: modelToken,
 		})
 		if err != nil {
+			if shouldInvalidateConn(conn, err) {
+				dialer.invalidate(key, conn)
+			}
 			break
 		}
 		for _, m := range resp.GetModels() {
@@ -437,6 +612,9 @@ func listAXScope(ctx context.Context, dialer *axDialer, target AXTarget) AXListS
 			PageToken: gwToken,
 		})
 		if err != nil {
+			if shouldInvalidateConn(conn, err) {
+				dialer.invalidate(key, conn)
+			}
 			break
 		}
 		for _, gw := range resp.GetGateways() {
@@ -468,11 +646,11 @@ func mutateAXResource(ctx context.Context, dialer *axDialer, req AXActionRequest
 		return AXActionResult{Error: "resource name is required"}
 	}
 
+	key := targetKey(normalizeServerURL(req.Target.ServerURL), req.Target)
 	c, conn, err := dialer.dial(ctx, req.Target)
 	if err != nil {
 		return AXActionResult{Error: err.Error()}
 	}
-	defer func() { _ = conn.Close() }()
 
 	callCtx, cancel := context.WithTimeout(ctx, grpcCallTimeout)
 	defer cancel()
@@ -509,6 +687,9 @@ func mutateAXResource(ctx context.Context, dialer *axDialer, req AXActionRequest
 	}
 
 	if err != nil {
+		if shouldInvalidateConn(conn, err) {
+			dialer.invalidate(key, conn)
+		}
 		return AXActionResult{Error: err.Error()}
 	}
 	return AXActionResult{OK: true}
