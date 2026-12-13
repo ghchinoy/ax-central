@@ -17,14 +17,7 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import xtermCss from "@xterm/xterm/css/xterm.css?inline";
-import {
-  css,
-  html,
-  LitElement,
-  nothing,
-  type PropertyValues,
-  unsafeCSS,
-} from "lit";
+import { css, html, LitElement, nothing, unsafeCSS } from "lit";
 import { customElement, property, query, state } from "lit/decorators.js";
 import { ensureStudioBridge } from "../bridge";
 import { icon, renderPhaseIcon } from "../icons";
@@ -71,6 +64,8 @@ export interface TerminalBackend {
   hasSelection(): boolean;
   getSelection(): string;
   focus(): void;
+  blur(): void;
+  attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean): void;
   dispose(): void;
 }
 
@@ -145,6 +140,12 @@ export function createTerminalBackend(): TerminalBackend {
     focus() {
       term?.focus();
     },
+    blur() {
+      term?.blur();
+    },
+    attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) {
+      term?.attachCustomKeyEventHandler(handler);
+    },
     dispose() {
       term?.dispose();
       term = null;
@@ -171,9 +172,10 @@ export class AxTerminalSession extends LitElement {
   @state() private size = "";
   @state() private resized = false;
   @state() private copied = false;
+  @state() private tabFocusMode = false;
+  @state() private focusAnnouncement = "";
   @query(".term-host") private hostEl?: HTMLDivElement;
 
-  private term: TerminalBackend | null = null;
   private cleanupSession: (() => void) | null = null;
   private offStore: (() => void) | null = null;
 
@@ -184,12 +186,6 @@ export class AxTerminalSession extends LitElement {
 
   override firstUpdated(): void {
     this.startTerminal();
-  }
-
-  override updated(changed: PropertyValues<this>): void {
-    if (changed.has("active") && this.active) {
-      this.term?.focus();
-    }
   }
 
   override disconnectedCallback(): void {
@@ -249,12 +245,69 @@ export class AxTerminalSession extends LitElement {
       fontSize: 13,
       lineHeight: 1.15,
     });
-    this.term = term;
-    if (this.active) term.focus();
+    const helperTextarea = el.querySelector<HTMLTextAreaElement>(
+      ".xterm-helper-textarea",
+    );
+    helperTextarea?.setAttribute("aria-describedby", "term-escape-hint");
+
+    term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
+      if (event.type !== "keydown") return true;
+
+      if (
+        event.key === "Escape" &&
+        event.shiftKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey
+      ) {
+        event.preventDefault();
+        term.blur();
+        const exitTarget = this.shadowRoot?.querySelector<HTMLButtonElement>(
+          ".term-title button:not(:disabled)",
+        );
+        if (exitTarget) {
+          exitTarget.focus();
+        } else {
+          this.focus();
+        }
+        return false;
+      }
+
+      if (
+        event.ctrlKey &&
+        event.shiftKey &&
+        !event.altKey &&
+        !event.metaKey &&
+        event.key.toLowerCase() === "m"
+      ) {
+        event.preventDefault();
+        if (!event.repeat) {
+          this.tabFocusMode = !this.tabFocusMode;
+          this.focusAnnouncement = this.tabFocusMode
+            ? "Tab focus mode on"
+            : "Tab focus mode off";
+        }
+        return false;
+      }
+
+      if (
+        this.tabFocusMode &&
+        event.key === "Tab" &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey
+      ) {
+        return false;
+      }
+
+      return true;
+    });
 
     const { cols, rows } = term;
     this.size = `${cols}×${rows}`;
     this.resized = false;
+    this.tabFocusMode = false;
+    this.focusAnnouncement = "";
     this.status = "connecting";
     this.mode = null;
 
@@ -368,7 +421,6 @@ export class AxTerminalSession extends LitElement {
       input.dispose();
       observer.disconnect();
       void window.studio.closeSession(sid);
-      this.term = null;
       term.dispose();
     };
   }
@@ -440,6 +492,17 @@ export class AxTerminalSession extends LitElement {
             }
           </span>
           <span class="spacer"></span>
+          <span id="term-escape-hint" class="term-hint">
+            Shift+Esc to exit · Ctrl+Shift+M for Tab
+            focus${
+              this.tabFocusMode
+                ? html` · <strong class="term-tab-mode">Tab focus on</strong>`
+                : nothing
+            }
+          </span>
+          <span class="sr" role="status" aria-live="polite" aria-atomic="true">
+            ${this.focusAnnouncement}
+          </span>
           ${
             this.resized && this.status !== "exited"
               ? html`<span>Window resized</span>`
@@ -493,6 +556,14 @@ export class AxTerminalSession extends LitElement {
         background: var(--console);
         cursor: text;
       }
+      .term-body:focus-within {
+        position: relative;
+        z-index: 1;
+        outline: var(--focus);
+        box-shadow:
+          inset 0 0 0 2px var(--console),
+          inset 0 0 0 4px #8ab4f8;
+      }
       .term-host {
         width: 100%;
         height: 100%;
@@ -509,7 +580,11 @@ export class AxTerminalSession extends LitElement {
       .term-foot {
         padding: 7px 16px;
         gap: 8px;
+        flex-wrap: wrap;
         border-top: 1px solid var(--border);
+      }
+      .term-tab-mode {
+        color: var(--primary);
       }
     `,
   ];

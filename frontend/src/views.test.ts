@@ -2340,4 +2340,224 @@ describe("Luminous 0.15–0.19 patterns & WCAG 2 A/AA in ax-central", () => {
         .updateComplete;
     }
   });
+
+  it("prevents xterm.js keyboard trap with escape shortcuts, hint, aria-live, and focus ring", async () => {
+    const el = document.createElement("ax-central") as AxCentral;
+    document.body.append(el);
+    await el.ready;
+    await el.updateComplete;
+
+    const writes: string[] = [];
+    const origWriteSession = window.studio.writeSession;
+    window.studio.writeSession = async (_id, data) => {
+      writes.push(data);
+    };
+
+    try {
+      const runningTask = store.state.tasks.find((t) => t.phase === "running")!;
+      expect(runningTask).toBeDefined();
+
+      // Opening a terminal tab must not auto-focus xterm.js
+      store.openTerminal(runningTask);
+      await el.updateComplete;
+      const termView = el.shadowRoot!.querySelector("ax-terminal")!;
+      await (termView as unknown as { updateComplete: Promise<boolean> })
+        .updateComplete;
+      const sessEl = termView.shadowRoot!.querySelector("ax-terminal-session")!;
+      expect(sessEl).not.toBeNull();
+      await (sessEl as unknown as { updateComplete: Promise<boolean> })
+        .updateComplete;
+
+      const shadow = sessEl.shadowRoot!;
+      const helper = shadow.querySelector<HTMLTextAreaElement>(
+        ".xterm-helper-textarea",
+      )!;
+      expect(helper).not.toBeNull();
+      expect(shadow.activeElement).not.toBe(helper);
+
+      // Switching active property must not auto-focus xterm.js either
+      (sessEl as unknown as { active: boolean }).active = false;
+      await (sessEl as unknown as { updateComplete: Promise<boolean> })
+        .updateComplete;
+      (sessEl as unknown as { active: boolean }).active = true;
+      await (sessEl as unknown as { updateComplete: Promise<boolean> })
+        .updateComplete;
+      expect(shadow.activeElement).not.toBe(helper);
+
+      // Footer hint is visible and linked to xterm helper textarea via aria-describedby
+      const hint = shadow.querySelector<HTMLElement>("#term-escape-hint")!;
+      expect(hint).not.toBeNull();
+      const hintText = () =>
+        hint.textContent?.replace(/\s+/g, " ").trim() ?? "";
+      expect(hintText()).toContain("Shift+Esc to exit");
+      expect(hintText()).toContain("Ctrl+Shift+M for Tab focus");
+      expect(helper.getAttribute("aria-describedby")).toBe("term-escape-hint");
+
+      const liveRegion = shadow.querySelector<HTMLElement>(
+        '.term-foot [aria-live="polite"]',
+      )!;
+      expect(liveRegion).not.toBeNull();
+
+      // Focusing xterm applies :focus-within high-contrast ring on .term-body
+      const termBody = shadow.querySelector<HTMLElement>(".term-body")!;
+      helper.focus();
+      expect(shadow.activeElement).toBe(helper);
+      const bodyStyle = getComputedStyle(termBody);
+      expect(bodyStyle.outlineStyle).not.toBe("none");
+      expect(bodyStyle.boxShadow).toContain("inset");
+
+      // Normal Tab and bare Escape pass through to the PTY when tabFocusMode is false
+      writes.length = 0;
+      helper.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Tab",
+          code: "Tab",
+          keyCode: 9,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      helper.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          code: "Escape",
+          keyCode: 27,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      expect(writes).toContain("\t");
+      expect(writes).toContain("\x1b");
+
+      // Shift+Escape blurs terminal and focuses first enabled button in .term-title
+      writes.length = 0;
+      const firstTitleBtn = shadow.querySelector<HTMLButtonElement>(
+        ".term-title button:not(:disabled)",
+      )!;
+      expect(firstTitleBtn).not.toBeNull();
+      const shiftEsc = new KeyboardEvent("keydown", {
+        key: "Escape",
+        code: "Escape",
+        keyCode: 27,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      helper.dispatchEvent(shiftEsc);
+      expect(shiftEsc.defaultPrevented).toBe(true);
+      expect(shadow.activeElement).toBe(firstTitleBtn);
+      expect(writes).toEqual([]);
+
+      // Re-focus terminal and toggle Tab focus mode with Ctrl+Shift+M
+      helper.focus();
+      expect(shadow.activeElement).toBe(helper);
+      const toggleOn = new KeyboardEvent("keydown", {
+        key: "M",
+        code: "KeyM",
+        keyCode: 77,
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      helper.dispatchEvent(toggleOn);
+      expect(toggleOn.defaultPrevented).toBe(true);
+      await (sessEl as unknown as { updateComplete: Promise<boolean> })
+        .updateComplete;
+      expect(hint.textContent).toContain("Tab focus on");
+      expect(liveRegion.textContent?.trim()).toBe("Tab focus mode on");
+
+      // Key repeat on Ctrl+Shift+M must not oscillate tabFocusMode
+      const toggleRepeat = new KeyboardEvent("keydown", {
+        key: "M",
+        code: "KeyM",
+        keyCode: 77,
+        ctrlKey: true,
+        shiftKey: true,
+        repeat: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      helper.dispatchEvent(toggleRepeat);
+      expect(toggleRepeat.defaultPrevented).toBe(true);
+      await (sessEl as unknown as { updateComplete: Promise<boolean> })
+        .updateComplete;
+      expect(hint.textContent).toContain("Tab focus on");
+
+      // While tabFocusMode is true, Tab and Shift+Tab are not sent to PTY or prevented
+      writes.length = 0;
+      const tabInFocusMode = new KeyboardEvent("keydown", {
+        key: "Tab",
+        code: "Tab",
+        keyCode: 9,
+        bubbles: true,
+        cancelable: true,
+      });
+      helper.dispatchEvent(tabInFocusMode);
+      const shiftTabInFocusMode = new KeyboardEvent("keydown", {
+        key: "Tab",
+        code: "Tab",
+        keyCode: 9,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      helper.dispatchEvent(shiftTabInFocusMode);
+      expect(tabInFocusMode.defaultPrevented).toBe(false);
+      expect(shiftTabInFocusMode.defaultPrevented).toBe(false);
+      expect(writes).toEqual([]);
+
+      // Toggle Tab focus mode off with Ctrl+Shift+M
+      helper.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "M",
+          code: "KeyM",
+          keyCode: 77,
+          ctrlKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await (sessEl as unknown as { updateComplete: Promise<boolean> })
+        .updateComplete;
+      expect(hint.textContent).not.toContain("Tab focus on");
+      expect(liveRegion.textContent?.trim()).toBe("Tab focus mode off");
+
+      // Reconnect resets tabFocusMode back to false
+      helper.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "M",
+          code: "KeyM",
+          keyCode: 77,
+          ctrlKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await (sessEl as unknown as { updateComplete: Promise<boolean> })
+        .updateComplete;
+      expect(hintText()).toContain("Tab focus on");
+      (sessEl as unknown as { startTerminal(): void }).startTerminal();
+      await (sessEl as unknown as { updateComplete: Promise<boolean> })
+        .updateComplete;
+      expect(hintText()).not.toContain("Tab focus on");
+
+      // Verify axe WCAG 2 A/AA compliance on ax-terminal-session in light and dark themes
+      for (const theme of ["light", "dark"] as const) {
+        document.documentElement.dataset.theme = theme;
+        await new Promise((r) => requestAnimationFrame(r));
+        const res = await axe.run(sessEl, {
+          runOnly: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"],
+        });
+        expect(
+          res.violations,
+          `ax-terminal-session (${theme}) axe violations`,
+        ).toEqual([]);
+      }
+    } finally {
+      window.studio.writeSession = origWriteSession;
+    }
+  });
 });
