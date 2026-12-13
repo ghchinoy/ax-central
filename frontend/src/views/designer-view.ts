@@ -2276,7 +2276,7 @@ ${lines.map(this.renderYamlLine)}</pre>`
         height: 10px;
         border-radius: 5px;
         background: var(--surface-container);
-        border: 1px solid var(--border);
+        border: 1px solid var(--control-border);
       }
       .meter-fill {
         position: absolute;
@@ -2311,10 +2311,42 @@ ${lines.map(this.renderYamlLine)}</pre>`
         margin: -8px 0 0 -8px;
         border-radius: 50%;
         background: #fff;
-        border: 1px solid var(--outline-variant);
+        border: 1px solid var(--control-border);
         box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
         pointer-events: none;
         transition: left 0.12s ease-out;
+      }
+      .meter-track:focus-within {
+        outline: var(--focus);
+        outline-offset: 4px;
+        box-shadow: 0 0 0 2px var(--surface-bright);
+      }
+      .meter-track:focus-within::after {
+        border-color: var(--on-surface);
+        box-shadow:
+          0 0 0 2px var(--surface-bright),
+          0 0 0 4px var(--on-surface);
+      }
+      @supports selector(:has(*)) {
+        .meter-track:focus-within {
+          outline: none;
+          box-shadow: none;
+        }
+        .meter-track:focus-within::after {
+          border-color: var(--control-border);
+          box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+        }
+        .meter-track:has(input[type="range"]:focus-visible) {
+          outline: var(--focus);
+          outline-offset: 4px;
+          box-shadow: 0 0 0 2px var(--surface-bright);
+        }
+        .meter-track:has(input[type="range"]:focus-visible)::after {
+          border-color: var(--on-surface);
+          box-shadow:
+            0 0 0 2px var(--surface-bright),
+            0 0 0 4px var(--on-surface);
+        }
       }
       .meter-ticks {
         display: flex;
@@ -2479,7 +2511,6 @@ ${lines.map(this.renderYamlLine)}</pre>`
         min-height: 0;
         resize: none;
         border: 0;
-        outline: none;
         margin: 0;
         padding: 10px 16px 16px 12px;
         background: var(--surface-bright);
@@ -2488,6 +2519,34 @@ ${lines.map(this.renderYamlLine)}</pre>`
         line-height: 19px;
         white-space: pre;
         tab-size: 2;
+      }
+      .yaml-raw:focus-visible {
+        outline: var(--focus);
+        outline-offset: -2px;
+      }
+
+      @media (forced-colors: active) {
+        .meter-track {
+          border-color: CanvasText;
+          background: Canvas;
+        }
+        .meter-fill {
+          background: Highlight;
+          forced-color-adjust: none;
+        }
+        .meter-track::after {
+          background: ButtonText;
+          border: 2px solid Canvas;
+          forced-color-adjust: none;
+        }
+        .meter-track:focus-within,
+        .meter-track:has(input[type="range"]:focus-visible) {
+          outline-color: Highlight;
+        }
+        .yaml-raw:focus-visible {
+          outline: 3px solid Highlight;
+          outline-offset: -2px;
+        }
       }
       .y-key {
         color: var(--primary);

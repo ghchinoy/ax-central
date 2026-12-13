@@ -47,6 +47,9 @@
   --on-surface-low: rgba(0, 0, 0, 0.08);
   --outline: #747775;
   --outline-variant: #c4c7c5;
+  --control-border: var(--outline);
+  --control-track: var(--outline);
+  --control-active-border: var(--outline);
 
   /* Brand & semantic containers (WCAG AA verified) */
   --primary: #0b57d0;
@@ -138,6 +141,9 @@
     --on-surface-low: rgba(255, 255, 255, 0.12);
     --outline: #8e918f;
     --outline-variant: #444746;
+    --control-border: var(--outline);
+    --control-track: var(--outline);
+    --control-active-border: var(--outline);
     --primary: #a7c7fa;
     --on-primary: #072e70;
     --primary-container: #0842a1;
@@ -183,6 +189,9 @@
   --on-surface-low: rgba(255, 255, 255, 0.12);
   --outline: #8e918f;
   --outline-variant: #444746;
+  --control-border: var(--outline);
+  --control-track: var(--outline);
+  --control-active-border: var(--outline);
   --primary: #a7c7fa;
   --on-primary: #072e70;
   --primary-container: #0842a1;
