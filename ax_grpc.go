@@ -481,157 +481,191 @@ func listAXScope(ctx context.Context, dialer *axDialer, target AXTarget) AXListS
 	callCtx, cancel := context.WithTimeout(ctx, grpcCallTimeout)
 	defer cancel()
 
+	tasks := []AXTaskItem{}
+	workspaces := []AXWorkspaceItem{}
+	models := []AXModelItem{}
+	gateways := []AXGatewayItem{}
+	var taskErr error
+
+	var wg sync.WaitGroup
+	wg.Add(4)
+
 	// Paginated ListTasks
-	var taskToken string
-	for {
-		resp, err := c.ListTasks(callCtx, &v1alpha1.ListTasksRequest{
-			Atespace:  ates,
-			PageSize:  200,
-			PageToken: taskToken,
-		})
-		if err != nil {
-			if shouldInvalidateConn(conn, err) {
-				dialer.invalidate(key, conn)
-			}
-			snap.Error = err.Error()
-			return snap
-		}
-		for _, t := range resp.GetTasks() {
-			if t.GetApiVersion() == "" {
-				t.ApiVersion = "ax.io/v1alpha1"
-			}
-			if t.GetKind() == "" {
-				t.Kind = "Task"
-			}
-			meta := t.GetMetadata()
-			var created time.Time
-			if ts := meta.GetCreateTime(); ts != nil {
-				created = ts.AsTime()
-			}
-			snap.Tasks = append(snap.Tasks, AXTaskItem{
-				Name:     meta.GetName(),
-				Atespace: meta.GetAtespace(),
-				State:    t.GetStatus().GetState().String(),
-				Actor:    t.GetStatus().GetActor(),
-				Age:      formatAge(created),
-				Manifest: protoToYAML(t),
+	go func() {
+		defer wg.Done()
+		var taskToken string
+		for {
+			resp, err := c.ListTasks(callCtx, &v1alpha1.ListTasksRequest{
+				Atespace:  ates,
+				PageSize:  200,
+				PageToken: taskToken,
 			})
+			if err != nil {
+				if shouldInvalidateConn(conn, err) {
+					dialer.invalidate(key, conn)
+				}
+				taskErr = err
+				cancel()
+				return
+			}
+			for _, t := range resp.GetTasks() {
+				if t.GetApiVersion() == "" {
+					t.ApiVersion = "ax.io/v1alpha1"
+				}
+				if t.GetKind() == "" {
+					t.Kind = "Task"
+				}
+				meta := t.GetMetadata()
+				var created time.Time
+				if ts := meta.GetCreateTime(); ts != nil {
+					created = ts.AsTime()
+				}
+				tasks = append(tasks, AXTaskItem{
+					Name:     meta.GetName(),
+					Atespace: meta.GetAtespace(),
+					State:    t.GetStatus().GetState().String(),
+					Actor:    t.GetStatus().GetActor(),
+					Age:      formatAge(created),
+					Manifest: protoToYAML(t),
+				})
+			}
+			taskToken = resp.GetNextPageToken()
+			if taskToken == "" {
+				break
+			}
 		}
-		taskToken = resp.GetNextPageToken()
-		if taskToken == "" {
-			break
-		}
-	}
+	}()
 
 	// Paginated ListWorkspaces
-	var wsToken string
-	for {
-		resp, err := c.ListWorkspaces(callCtx, &v1alpha1.ListWorkspacesRequest{
-			Atespace:  ates,
-			PageSize:  200,
-			PageToken: wsToken,
-		})
-		if err != nil {
-			if shouldInvalidateConn(conn, err) {
-				dialer.invalidate(key, conn)
-			}
-			break
-		}
-		for _, w := range resp.GetWorkspaces() {
-			if w.GetApiVersion() == "" {
-				w.ApiVersion = "ax.io/v1alpha1"
-			}
-			if w.GetKind() == "" {
-				w.Kind = "Workspace"
-			}
-			meta := w.GetMetadata()
-			mcpCount := len(w.GetSpec().GetMcp().GetServers())
-			for _, reg := range w.GetSpec().GetMcp().GetRegistries() {
-				mcpCount += len(reg.GetServers())
-			}
-			snap.Workspaces = append(snap.Workspaces, AXWorkspaceItem{
-				Name:       meta.GetName(),
-				Atespace:   meta.GetAtespace(),
-				Phase:      w.GetStatus().GetPhase(),
-				GitRepos:   len(w.GetSpec().GetSetup().GetGit()),
-				MCPServers: mcpCount,
-				Manifest:   protoToYAML(w),
+	go func() {
+		defer wg.Done()
+		var wsToken string
+		for {
+			resp, err := c.ListWorkspaces(callCtx, &v1alpha1.ListWorkspacesRequest{
+				Atespace:  ates,
+				PageSize:  200,
+				PageToken: wsToken,
 			})
+			if err != nil {
+				if shouldInvalidateConn(conn, err) {
+					dialer.invalidate(key, conn)
+				}
+				break
+			}
+			for _, w := range resp.GetWorkspaces() {
+				if w.GetApiVersion() == "" {
+					w.ApiVersion = "ax.io/v1alpha1"
+				}
+				if w.GetKind() == "" {
+					w.Kind = "Workspace"
+				}
+				meta := w.GetMetadata()
+				mcpCount := len(w.GetSpec().GetMcp().GetServers())
+				for _, reg := range w.GetSpec().GetMcp().GetRegistries() {
+					mcpCount += len(reg.GetServers())
+				}
+				workspaces = append(workspaces, AXWorkspaceItem{
+					Name:       meta.GetName(),
+					Atespace:   meta.GetAtespace(),
+					Phase:      w.GetStatus().GetPhase(),
+					GitRepos:   len(w.GetSpec().GetSetup().GetGit()),
+					MCPServers: mcpCount,
+					Manifest:   protoToYAML(w),
+				})
+			}
+			wsToken = resp.GetNextPageToken()
+			if wsToken == "" {
+				break
+			}
 		}
-		wsToken = resp.GetNextPageToken()
-		if wsToken == "" {
-			break
-		}
-	}
+	}()
 
 	// Paginated ListModels
-	var modelToken string
-	for {
-		resp, err := c.ListModels(callCtx, &v1alpha1.ListModelsRequest{
-			Atespace:  ates,
-			PageSize:  200,
-			PageToken: modelToken,
-		})
-		if err != nil {
-			if shouldInvalidateConn(conn, err) {
-				dialer.invalidate(key, conn)
-			}
-			break
-		}
-		for _, m := range resp.GetModels() {
-			if m.GetApiVersion() == "" {
-				m.ApiVersion = "ax.io/v1alpha1"
-			}
-			if m.GetKind() == "" {
-				m.Kind = "Model"
-			}
-			meta := m.GetMetadata()
-			sk := m.GetSpec().GetSecretKey()
-			snap.Models = append(snap.Models, AXModelItem{
-				Name:       meta.GetName(),
-				Atespace:   meta.GetAtespace(),
-				Provider:   m.GetSpec().GetProvider(),
-				ModelID:    m.GetSpec().GetModel(),
-				SecretName: sk.GetName(),
-				SecretKey:  sk.GetKey(),
-				Manifest:   protoToYAML(m),
+	go func() {
+		defer wg.Done()
+		var modelToken string
+		for {
+			resp, err := c.ListModels(callCtx, &v1alpha1.ListModelsRequest{
+				Atespace:  ates,
+				PageSize:  200,
+				PageToken: modelToken,
 			})
+			if err != nil {
+				if shouldInvalidateConn(conn, err) {
+					dialer.invalidate(key, conn)
+				}
+				break
+			}
+			for _, m := range resp.GetModels() {
+				if m.GetApiVersion() == "" {
+					m.ApiVersion = "ax.io/v1alpha1"
+				}
+				if m.GetKind() == "" {
+					m.Kind = "Model"
+				}
+				meta := m.GetMetadata()
+				sk := m.GetSpec().GetSecretKey()
+				models = append(models, AXModelItem{
+					Name:       meta.GetName(),
+					Atespace:   meta.GetAtespace(),
+					Provider:   m.GetSpec().GetProvider(),
+					ModelID:    m.GetSpec().GetModel(),
+					SecretName: sk.GetName(),
+					SecretKey:  sk.GetKey(),
+					Manifest:   protoToYAML(m),
+				})
+			}
+			modelToken = resp.GetNextPageToken()
+			if modelToken == "" {
+				break
+			}
 		}
-		modelToken = resp.GetNextPageToken()
-		if modelToken == "" {
-			break
-		}
-	}
+	}()
 
 	// Paginated ListGateways
-	var gwToken string
-	for {
-		resp, err := c.ListGateways(callCtx, &v1alpha1.ListGatewaysRequest{
-			Atespace:  ates,
-			PageSize:  200,
-			PageToken: gwToken,
-		})
-		if err != nil {
-			if shouldInvalidateConn(conn, err) {
-				dialer.invalidate(key, conn)
+	go func() {
+		defer wg.Done()
+		var gwToken string
+		for {
+			resp, err := c.ListGateways(callCtx, &v1alpha1.ListGatewaysRequest{
+				Atespace:  ates,
+				PageSize:  200,
+				PageToken: gwToken,
+			})
+			if err != nil {
+				if shouldInvalidateConn(conn, err) {
+					dialer.invalidate(key, conn)
+				}
+				break
 			}
-			break
-		}
-		for _, gw := range resp.GetGateways() {
-			if gw.GetApiVersion() == "" {
-				gw.ApiVersion = "ax.io/v1alpha1"
+			for _, gw := range resp.GetGateways() {
+				if gw.GetApiVersion() == "" {
+					gw.ApiVersion = "ax.io/v1alpha1"
+				}
+				if gw.GetKind() == "" {
+					gw.Kind = "Gateway"
+				}
+				gateways = append(gateways, summarizeGateway(gw, protoToYAML(gw)))
 			}
-			if gw.GetKind() == "" {
-				gw.Kind = "Gateway"
+			gwToken = resp.GetNextPageToken()
+			if gwToken == "" {
+				break
 			}
-			snap.Gateways = append(snap.Gateways, summarizeGateway(gw, protoToYAML(gw)))
 		}
-		gwToken = resp.GetNextPageToken()
-		if gwToken == "" {
-			break
-		}
+	}()
+
+	wg.Wait()
+
+	if taskErr != nil {
+		snap.Tasks = tasks
+		snap.Error = taskErr.Error()
+		return snap
 	}
 
+	snap.Tasks = tasks
+	snap.Workspaces = workspaces
+	snap.Models = models
+	snap.Gateways = gateways
 	snap.OK = true
 	return snap
 }

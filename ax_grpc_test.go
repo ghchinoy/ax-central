@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -31,7 +32,9 @@ import (
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -579,5 +582,297 @@ func TestAXListScopeLoopbackBenchmark(t *testing.T) {
 	t.Logf("loopback AXListScope pooled: dials=%d median=%v samples=%v", dials.Load(), median, durations)
 	if got := dials.Load(); got != 1 {
 		t.Fatalf("dial count across %d samples = %d, want 1", samples, got)
+	}
+}
+
+type configurableAXServer struct {
+	v1alpha1.UnimplementedAXServer
+
+	listTasksFn      func(context.Context, *v1alpha1.ListTasksRequest) (*v1alpha1.ListTasksResponse, error)
+	listWorkspacesFn func(context.Context, *v1alpha1.ListWorkspacesRequest) (*v1alpha1.ListWorkspacesResponse, error)
+	listModelsFn     func(context.Context, *v1alpha1.ListModelsRequest) (*v1alpha1.ListModelsResponse, error)
+	listGatewaysFn   func(context.Context, *v1alpha1.ListGatewaysRequest) (*v1alpha1.ListGatewaysResponse, error)
+}
+
+func (s *configurableAXServer) ListTasks(ctx context.Context, req *v1alpha1.ListTasksRequest) (*v1alpha1.ListTasksResponse, error) {
+	if s.listTasksFn != nil {
+		return s.listTasksFn(ctx, req)
+	}
+	return (&fakeAXServer{}).ListTasks(ctx, req)
+}
+
+func (s *configurableAXServer) ListWorkspaces(ctx context.Context, req *v1alpha1.ListWorkspacesRequest) (*v1alpha1.ListWorkspacesResponse, error) {
+	if s.listWorkspacesFn != nil {
+		return s.listWorkspacesFn(ctx, req)
+	}
+	return (&fakeAXServer{}).ListWorkspaces(ctx, req)
+}
+
+func (s *configurableAXServer) ListModels(ctx context.Context, req *v1alpha1.ListModelsRequest) (*v1alpha1.ListModelsResponse, error) {
+	if s.listModelsFn != nil {
+		return s.listModelsFn(ctx, req)
+	}
+	return (&fakeAXServer{}).ListModels(ctx, req)
+}
+
+func (s *configurableAXServer) ListGateways(ctx context.Context, req *v1alpha1.ListGatewaysRequest) (*v1alpha1.ListGatewaysResponse, error) {
+	if s.listGatewaysFn != nil {
+		return s.listGatewaysFn(ctx, req)
+	}
+	return (&fakeAXServer{}).ListGateways(ctx, req)
+}
+
+func startFakeAXGRPC(t *testing.T, impl v1alpha1.AXServer) AXTarget {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() error = %v", err)
+	}
+	srv := grpc.NewServer()
+	v1alpha1.RegisterAXServer(srv, impl)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	return AXTarget{
+		ServerURL: lis.Addr().String(),
+		Atespace:  "default",
+	}
+}
+
+func TestAXListScopeAsymmetricErrors(t *testing.T) {
+	t.Run("ListTasks error cancels siblings and returns non-nil empty auxiliary slices", func(t *testing.T) {
+		var siblingCancelled atomic.Int32
+		blockUntilCanceled := func(ctx context.Context) error {
+			select {
+			case <-ctx.Done():
+				siblingCancelled.Add(1)
+				return ctx.Err()
+			case <-time.After(3 * time.Second):
+				return nil
+			}
+		}
+
+		srv := &configurableAXServer{
+			listTasksFn: func(_ context.Context, req *v1alpha1.ListTasksRequest) (*v1alpha1.ListTasksResponse, error) {
+				if req.GetPageToken() == "" {
+					return &v1alpha1.ListTasksResponse{
+						Tasks: []*v1alpha1.Task{{
+							Metadata: &v1alpha1.ObjectMeta{Name: "task-page-1", Atespace: req.GetAtespace()},
+							Status:   &v1alpha1.TaskStatus{State: v1alpha1.TaskState_TASK_STATE_RUNNING},
+						}},
+						NextPageToken: "page-2",
+					}, nil
+				}
+				return nil, status.Error(codes.Unavailable, "tasks backend down")
+			},
+			listWorkspacesFn: func(ctx context.Context, _ *v1alpha1.ListWorkspacesRequest) (*v1alpha1.ListWorkspacesResponse, error) {
+				if err := blockUntilCanceled(ctx); err != nil {
+					return nil, err
+				}
+				return &v1alpha1.ListWorkspacesResponse{}, nil
+			},
+			listModelsFn: func(ctx context.Context, _ *v1alpha1.ListModelsRequest) (*v1alpha1.ListModelsResponse, error) {
+				if err := blockUntilCanceled(ctx); err != nil {
+					return nil, err
+				}
+				return &v1alpha1.ListModelsResponse{}, nil
+			},
+			listGatewaysFn: func(ctx context.Context, _ *v1alpha1.ListGatewaysRequest) (*v1alpha1.ListGatewaysResponse, error) {
+				if err := blockUntilCanceled(ctx); err != nil {
+					return nil, err
+				}
+				return &v1alpha1.ListGatewaysResponse{}, nil
+			},
+		}
+
+		target := startFakeAXGRPC(t, srv)
+		start := time.Now()
+		snap := listAXScope(t.Context(), newAXDialer(), target)
+		elapsed := time.Since(start)
+
+		if snap.OK {
+			t.Fatalf("listAXScope(ListTasks error).OK = true, want false")
+		}
+		if !strings.Contains(snap.Error, "tasks backend down") {
+			t.Fatalf("listAXScope(ListTasks error).Error = %q, want substring %q", snap.Error, "tasks backend down")
+		}
+		if len(snap.Tasks) != 1 || snap.Tasks[0].Name != "task-page-1" {
+			t.Fatalf("listAXScope(ListTasks error).Tasks = %+v, want 1 task from page 1", snap.Tasks)
+		}
+		if snap.Workspaces == nil || len(snap.Workspaces) != 0 {
+			t.Fatalf("listAXScope(ListTasks error).Workspaces = %#v, want empty non-nil slice", snap.Workspaces)
+		}
+		if snap.Models == nil || len(snap.Models) != 0 {
+			t.Fatalf("listAXScope(ListTasks error).Models = %#v, want empty non-nil slice", snap.Models)
+		}
+		if snap.Gateways == nil || len(snap.Gateways) != 0 {
+			t.Fatalf("listAXScope(ListTasks error).Gateways = %#v, want empty non-nil slice", snap.Gateways)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("listAXScope(ListTasks error) elapsed = %v, want prompt sibling cancellation (< 2s)", elapsed)
+		}
+		if got := siblingCancelled.Load(); got == 0 {
+			t.Fatalf("siblingCancelled = %d, want > 0 (sibling RPCs should observe cancellation)", got)
+		}
+
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatalf("json.Marshal(snap) error = %v", err)
+		}
+		if strings.Contains(string(raw), ":null") {
+			t.Fatalf("json.Marshal(snap) = %s, want non-null slices", raw)
+		}
+	})
+
+	auxCases := []struct {
+		name      string
+		configure func(*configurableAXServer)
+		verify    func(*testing.T, AXListSnapshot)
+	}{
+		{
+			name: "ListWorkspaces error keeps partial pages and returns OK",
+			configure: func(s *configurableAXServer) {
+				s.listWorkspacesFn = func(_ context.Context, req *v1alpha1.ListWorkspacesRequest) (*v1alpha1.ListWorkspacesResponse, error) {
+					if req.GetPageToken() == "" {
+						return &v1alpha1.ListWorkspacesResponse{
+							Workspaces: []*v1alpha1.Workspace{{
+								Metadata: &v1alpha1.ObjectMeta{Name: "ws-page-1", Atespace: req.GetAtespace()},
+							}},
+							NextPageToken: "page-2",
+						}, nil
+					}
+					return nil, status.Error(codes.Internal, "workspace page 2 error")
+				}
+			},
+			verify: func(t *testing.T, snap AXListSnapshot) {
+				t.Helper()
+				if len(snap.Workspaces) != 1 || snap.Workspaces[0].Name != "ws-page-1" {
+					t.Fatalf("snap.Workspaces = %+v, want 1 workspace from page 1", snap.Workspaces)
+				}
+				if len(snap.Tasks) != 1 || len(snap.Models) != 1 || len(snap.Gateways) != 1 {
+					t.Fatalf("sibling counts = %d/%d/%d, want 1/1/1", len(snap.Tasks), len(snap.Models), len(snap.Gateways))
+				}
+			},
+		},
+		{
+			name: "ListModels error returns OK with other resources intact",
+			configure: func(s *configurableAXServer) {
+				s.listModelsFn = func(_ context.Context, _ *v1alpha1.ListModelsRequest) (*v1alpha1.ListModelsResponse, error) {
+					return nil, status.Error(codes.Internal, "models error")
+				}
+			},
+			verify: func(t *testing.T, snap AXListSnapshot) {
+				t.Helper()
+				if snap.Models == nil || len(snap.Models) != 0 {
+					t.Fatalf("snap.Models = %#v, want empty non-nil slice", snap.Models)
+				}
+				if len(snap.Tasks) != 1 || len(snap.Workspaces) != 1 || len(snap.Gateways) != 1 {
+					t.Fatalf("sibling counts = %d/%d/%d, want 1/1/1", len(snap.Tasks), len(snap.Workspaces), len(snap.Gateways))
+				}
+			},
+		},
+		{
+			name: "ListGateways error returns OK with other resources intact",
+			configure: func(s *configurableAXServer) {
+				s.listGatewaysFn = func(_ context.Context, _ *v1alpha1.ListGatewaysRequest) (*v1alpha1.ListGatewaysResponse, error) {
+					return nil, status.Error(codes.Internal, "gateways error")
+				}
+			},
+			verify: func(t *testing.T, snap AXListSnapshot) {
+				t.Helper()
+				if snap.Gateways == nil || len(snap.Gateways) != 0 {
+					t.Fatalf("snap.Gateways = %#v, want empty non-nil slice", snap.Gateways)
+				}
+				if len(snap.Tasks) != 1 || len(snap.Workspaces) != 1 || len(snap.Models) != 1 {
+					t.Fatalf("sibling counts = %d/%d/%d, want 1/1/1", len(snap.Tasks), len(snap.Workspaces), len(snap.Models))
+				}
+			},
+		},
+	}
+
+	for _, tc := range auxCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &configurableAXServer{}
+			tc.configure(srv)
+			target := startFakeAXGRPC(t, srv)
+
+			snap := listAXScope(t.Context(), newAXDialer(), target)
+			if !snap.OK || snap.Error != "" {
+				t.Fatalf("listAXScope(%s) = {OK:%v, Error:%q}, want {OK:true, Error:\"\"}", tc.name, snap.OK, snap.Error)
+			}
+			tc.verify(t, snap)
+		})
+	}
+}
+
+func TestAXListScopeConcurrentRPCs(t *testing.T) {
+	const rpcDelay = 25 * time.Millisecond
+
+	var inFlight atomic.Int32
+	var peakInFlight atomic.Int32
+	recordRPC := func(ctx context.Context) error {
+		cur := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			prev := peakInFlight.Load()
+			if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		timer := time.NewTimer(rpcDelay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+
+	base := &fakeAXServer{}
+	srv := &configurableAXServer{
+		listTasksFn: func(ctx context.Context, req *v1alpha1.ListTasksRequest) (*v1alpha1.ListTasksResponse, error) {
+			if err := recordRPC(ctx); err != nil {
+				return nil, err
+			}
+			return base.ListTasks(ctx, req)
+		},
+		listWorkspacesFn: func(ctx context.Context, req *v1alpha1.ListWorkspacesRequest) (*v1alpha1.ListWorkspacesResponse, error) {
+			if err := recordRPC(ctx); err != nil {
+				return nil, err
+			}
+			return base.ListWorkspaces(ctx, req)
+		},
+		listModelsFn: func(ctx context.Context, req *v1alpha1.ListModelsRequest) (*v1alpha1.ListModelsResponse, error) {
+			if err := recordRPC(ctx); err != nil {
+				return nil, err
+			}
+			return base.ListModels(ctx, req)
+		},
+		listGatewaysFn: func(ctx context.Context, req *v1alpha1.ListGatewaysRequest) (*v1alpha1.ListGatewaysResponse, error) {
+			if err := recordRPC(ctx); err != nil {
+				return nil, err
+			}
+			return base.ListGateways(ctx, req)
+		},
+	}
+
+	target := startFakeAXGRPC(t, srv)
+	app := NewApp()
+
+	start := time.Now()
+	snap := app.AXListScope(target)
+	elapsed := time.Since(start)
+
+	if !snap.OK || snap.Error != "" {
+		t.Fatalf("app.AXListScope(%+v) = {OK:%v, Error:%q}, want OK", target, snap.OK, snap.Error)
+	}
+	if len(snap.Tasks) != 1 || len(snap.Workspaces) != 1 || len(snap.Models) != 1 || len(snap.Gateways) != 1 {
+		t.Fatalf("app.AXListScope(%+v) counts = %d/%d/%d/%d, want 1/1/1/1", target, len(snap.Tasks), len(snap.Workspaces), len(snap.Models), len(snap.Gateways))
+	}
+	if got := peakInFlight.Load(); got != 4 {
+		t.Fatalf("peakInFlight = %d, want 4 (all four list RPCs must overlap in flight)", got)
+	}
+	if maxAllowed := 60 * time.Millisecond; elapsed >= maxAllowed {
+		t.Fatalf("app.AXListScope(%+v) elapsed = %v, want < %v (4x single RPC delay is %v)", target, elapsed, maxAllowed, 4*rpcDelay)
 	}
 }
