@@ -21,6 +21,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -36,6 +37,7 @@ import (
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -149,6 +151,45 @@ func (f *fakeAXServer) DeleteGateway(_ context.Context, req *v1alpha1.DeleteGate
 	return &emptypb.Empty{}, nil
 }
 
+func (f *fakeAXServer) GetTask(_ context.Context, req *v1alpha1.GetTaskRequest) (*v1alpha1.Task, error) {
+	if req.GetName() == "missing" {
+		return nil, status.Error(codes.NotFound, "task not found")
+	}
+	return &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: req.GetName(), Atespace: req.GetAtespace()},
+		Spec: &v1alpha1.TaskSpec{
+			Profile: &v1alpha1.Profile{Image: "debian:12"},
+			Debug:   true,
+		},
+		Status: &v1alpha1.TaskStatus{State: v1alpha1.TaskState_TASK_STATE_RUNNING},
+	}, nil
+}
+
+func (f *fakeAXServer) GetWorkspace(_ context.Context, req *v1alpha1.GetWorkspaceRequest) (*v1alpha1.Workspace, error) {
+	return &v1alpha1.Workspace{
+		Metadata: &v1alpha1.ObjectMeta{Name: req.GetName(), Atespace: req.GetAtespace()},
+		Status:   &v1alpha1.WorkspaceStatus{Phase: "Ready"},
+	}, nil
+}
+
+func (f *fakeAXServer) GetModel(_ context.Context, req *v1alpha1.GetModelRequest) (*v1alpha1.Model, error) {
+	return &v1alpha1.Model{
+		Metadata: &v1alpha1.ObjectMeta{Name: req.GetName(), Atespace: req.GetAtespace()},
+		Spec:     &v1alpha1.ModelSpec{Provider: "google", Model: "gemini-3.8-flash"},
+	}, nil
+}
+
+func (f *fakeAXServer) GetGateway(_ context.Context, req *v1alpha1.GetGatewayRequest) (*v1alpha1.Gateway, error) {
+	return &v1alpha1.Gateway{
+		Metadata: &v1alpha1.ObjectMeta{Name: req.GetName(), Atespace: req.GetAtespace()},
+		Spec: &v1alpha1.GatewaySpec{
+			Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{"generativelanguage.googleapis.com"}},
+			}},
+		},
+	}, nil
+}
+
 func TestAXDirectGRPCListAndMutate(t *testing.T) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -166,12 +207,24 @@ func TestAXDirectGRPCListAndMutate(t *testing.T) {
 		Atespace:  "default",
 	}
 
+	beforeYAMLCalls := protoToYAMLCalls.Load()
 	snap := app.AXListScope(target)
+	if after := protoToYAMLCalls.Load(); after != beforeYAMLCalls {
+		t.Fatalf("AXListScope invoked protoToYAML %d times, want 0", after-beforeYAMLCalls)
+	}
 	if !snap.OK || snap.Error != "" {
 		t.Fatalf("AXListScope failed: %+v", snap)
 	}
 	if len(snap.Tasks) != 1 || snap.Tasks[0].Name != "triage-1" || snap.Tasks[0].State != "TASK_STATE_RUNNING" {
 		t.Fatalf("unexpected tasks: %+v", snap.Tasks)
+	}
+	if snap.Tasks[0].Manifest != "" || snap.Workspaces[0].Manifest != "" || snap.Models[0].Manifest != "" || snap.Gateways[0].Manifest != "" {
+		t.Fatalf("expected empty Manifest fields on list items")
+	}
+	if rawJSON, err := json.Marshal(snap); err != nil {
+		t.Fatalf("json.Marshal(snap): %v", err)
+	} else if strings.Contains(string(rawJSON), `"manifest"`) {
+		t.Fatalf("expected manifest key omitted from AXListSnapshot JSON, got: %s", string(rawJSON))
 	}
 	if len(snap.Workspaces) != 1 || snap.Workspaces[0].GitRepos != 1 {
 		t.Fatalf("unexpected workspaces: %+v", snap.Workspaces)
@@ -875,4 +928,408 @@ func TestAXListScopeConcurrentRPCs(t *testing.T) {
 	if maxAllowed := 60 * time.Millisecond; elapsed >= maxAllowed {
 		t.Fatalf("app.AXListScope(%+v) elapsed = %v, want < %v (4x single RPC delay is %v)", target, elapsed, maxAllowed, 4*rpcDelay)
 	}
+}
+
+func TestAXGetManifest(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srv := grpc.NewServer()
+	v1alpha1.RegisterAXServer(srv, &fakeAXServer{})
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+
+	app := NewApp()
+	target := AXTarget{ServerURL: lis.Addr().String(), Atespace: "default"}
+
+	cases := []struct {
+		kind     string
+		name     string
+		wantKind string
+	}{
+		{"task", "triage-1", "kind: Task"},
+		{"workspace", "repo-ws", "kind: Workspace"},
+		{"model", "gemini-fast", "kind: Model"},
+		{"gateway", "gemini-gw", "kind: Gateway"},
+	}
+	for _, tc := range cases {
+		res := app.AXGetManifest(target, tc.kind, tc.name)
+		if !res.OK || res.Error != "" {
+			t.Fatalf("AXGetManifest(%s, %s) failed: %+v", tc.kind, tc.name, res)
+		}
+		if !strings.Contains(res.Manifest, "apiVersion: ax.io/v1alpha1") {
+			t.Fatalf("AXGetManifest(%s, %s) missing apiVersion:\n%s", tc.kind, tc.name, res.Manifest)
+		}
+		if !strings.Contains(res.Manifest, tc.wantKind) {
+			t.Fatalf("AXGetManifest(%s, %s) missing %q:\n%s", tc.kind, tc.name, tc.wantKind, res.Manifest)
+		}
+		if !strings.Contains(res.Manifest, "name: "+tc.name) {
+			t.Fatalf("AXGetManifest(%s, %s) missing name:\n%s", tc.kind, tc.name, res.Manifest)
+		}
+	}
+
+	if res := app.AXGetManifest(target, "task", ""); res.OK || res.Error == "" {
+		t.Fatalf("expected error for empty name, got %+v", res)
+	}
+	if res := app.AXGetManifest(target, "unknown", "foo"); res.OK || res.Error == "" {
+		t.Fatalf("expected error for unsupported kind, got %+v", res)
+	}
+	if res := app.AXGetManifest(target, "task", "missing"); res.OK || !strings.Contains(res.Error, "not found") {
+		t.Fatalf("expected not found error for missing task, got %+v", res)
+	}
+}
+
+func TestSummarizeTaskParity(t *testing.T) {
+	created := time.Date(2026, 11, 1, 12, 30, 0, 123000000, time.UTC)
+	updated := time.Date(2026, 11, 1, 12, 31, 0, 0, time.UTC)
+
+	cfgTargets, err := structpb.NewStruct(map[string]any{
+		"targets": []any{" worker-1 ", "", "worker-2"},
+		"model":   "gemini-2.5-pro",
+	})
+	if err != nil {
+		t.Fatalf("NewStruct: %v", err)
+	}
+
+	task := &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{
+			Name:       "router-task",
+			Atespace:   "prod",
+			CreateTime: timestamppb.New(created),
+		},
+		Spec: &v1alpha1.TaskSpec{
+			Workspace: &v1alpha1.WorkspaceRef{Name: "billing-ws"},
+			Profile: &v1alpha1.Profile{
+				Image: "ghcr.io/rakyll/ax-images/gemini@sha256:abc123",
+				Resources: &v1alpha1.ResourcesSpec{
+					Limits: &v1alpha1.ResourceList{Cpu: "4", Memory: "8Gi"},
+				},
+				AteTemplate: &v1alpha1.ObjectRef{Name: "profile-tpl"},
+			},
+			Commands: []string{"/bin/agent", "--serve"},
+			Env: []*v1alpha1.EnvVar{
+				{Name: "LOG_LEVEL", Value: "debug"},
+				{Name: "AX_TARGETS", Value: "ignored-when-config-targets-set"},
+			},
+			Debug:   true,
+			Goal:    &v1alpha1.Goal{Text: "Route billing alerts"},
+			Gateway: &v1alpha1.GatewayRef{Name: "gemini-gw"},
+			Config:  cfgTargets,
+		},
+		Status: &v1alpha1.TaskStatus{
+			State:        v1alpha1.TaskState_TASK_STATE_RUNNING,
+			Actor:        "actor-router",
+			ActorUid:     "uid-123",
+			AteTemplate:  &v1alpha1.ObjectRef{Name: "status-tpl"},
+			ResolvedArgv: []string{"/bin/agent", "--serve", "--resolved"},
+			Conditions: []*v1alpha1.Condition{{
+				Type:       "Ready",
+				Status:     "True",
+				Reason:     "TaskRunning",
+				Message:    "Running",
+				UpdateTime: timestamppb.New(updated),
+			}},
+		},
+	}
+
+	got := summarizeTask(task)
+	if got.Workspace != "billing-ws" ||
+		got.Image != "ghcr.io/rakyll/ax-images/gemini@sha256:abc123" ||
+		got.CPU != "4" ||
+		got.Memory != "8Gi" ||
+		!got.Debug ||
+		got.CreateTime != "2026-11-01T12:30:00.123Z" ||
+		got.ActorUID != "uid-123" ||
+		got.AteActorTemplate != "status-tpl" ||
+		got.Goal != "Route billing alerts" ||
+		got.Gateway != "gemini-gw" ||
+		got.Model != "gemini-2.5-pro" {
+		t.Fatalf("unexpected task scalar fields: %+v", got)
+	}
+	if !reflect.DeepEqual(got.Command, []string{"/bin/agent", "--serve"}) {
+		t.Fatalf("Command = %v", got.Command)
+	}
+	if !reflect.DeepEqual(got.ResolvedArgv, []string{"/bin/agent", "--serve", "--resolved"}) {
+		t.Fatalf("ResolvedArgv = %v", got.ResolvedArgv)
+	}
+	if !reflect.DeepEqual(got.Targets, []string{"worker-1", "worker-2"}) {
+		t.Fatalf("Targets = %v, want [worker-1 worker-2]", got.Targets)
+	}
+	if !reflect.DeepEqual(got.Env, []AXEnvVar{
+		{Name: "LOG_LEVEL", Value: "debug"},
+		{Name: "AX_TARGETS", Value: "ignored-when-config-targets-set"},
+	}) {
+		t.Fatalf("Env = %+v", got.Env)
+	}
+	if !reflect.DeepEqual(got.Conditions, []AXCondition{{
+		Type:       "Ready",
+		Status:     "True",
+		Reason:     "TaskRunning",
+		Message:    "Running",
+		UpdateTime: "2026-11-01T12:31:00Z",
+	}}) {
+		t.Fatalf("Conditions = %+v", got.Conditions)
+	}
+
+	// Edge case: subAgents fallback + profile AteTemplate fallback.
+	cfgSub, _ := structpb.NewStruct(map[string]any{
+		"subAgents": []any{"sub-a", " sub-b "},
+		"model":     123, // non-string model must be ignored
+	})
+	subTask := summarizeTask(&v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "sub-task", Atespace: "default"},
+		Spec: &v1alpha1.TaskSpec{
+			Profile: &v1alpha1.Profile{AteTemplate: &v1alpha1.ObjectRef{Name: "profile-only-tpl"}},
+			Config:  cfgSub,
+		},
+	})
+	if !reflect.DeepEqual(subTask.Targets, []string{"sub-a", "sub-b"}) {
+		t.Fatalf("subAgents fallback Targets = %v", subTask.Targets)
+	}
+	if subTask.Model != "" {
+		t.Fatalf("non-string config.model = %q, want empty", subTask.Model)
+	}
+	if subTask.AteActorTemplate != "profile-only-tpl" {
+		t.Fatalf("AteActorTemplate = %q, want profile-only-tpl", subTask.AteActorTemplate)
+	}
+
+	// Edge case: AX_TARGETS and DGEM_TARGETS env fallbacks.
+	envAX := summarizeTask(&v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "env-ax", Atespace: "default"},
+		Spec: &v1alpha1.TaskSpec{
+			Env: []*v1alpha1.EnvVar{{Name: "AX_TARGETS", Value: " alpha , , beta "}},
+		},
+	})
+	if !reflect.DeepEqual(envAX.Targets, []string{"alpha", "beta"}) {
+		t.Fatalf("AX_TARGETS fallback = %v", envAX.Targets)
+	}
+
+	envDGEM := summarizeTask(&v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "env-dgem", Atespace: "default"},
+		Spec: &v1alpha1.TaskSpec{
+			Env: []*v1alpha1.EnvVar{{Name: "DGEM_TARGETS", Value: "specialist-1,specialist-2"}},
+		},
+	})
+	if !reflect.DeepEqual(envDGEM.Targets, []string{"specialist-1", "specialist-2"}) {
+		t.Fatalf("DGEM_TARGETS fallback = %v", envDGEM.Targets)
+	}
+}
+
+func TestSummarizeWorkspaceParity(t *testing.T) {
+	ws := &v1alpha1.Workspace{
+		Metadata: &v1alpha1.ObjectMeta{Name: "demo-ws", Atespace: "default"},
+		Spec: &v1alpha1.WorkspaceSpec{
+			Setup: &v1alpha1.WorkspaceSetup{
+				Git: []*v1alpha1.GitRepo{
+					{Name: "origin", Repo: "https://example.com/a.git", Ref: "release-1"},
+					{Name: "default-branch", Repo: "https://example.com/b.git"},
+				},
+				Files: []*v1alpha1.File{
+					{Path: "AGENTS.md", Content: "rules"},
+					{Path: "src/config.yaml", Content: "k: v"},
+				},
+				Commands: []string{"npm ci", "go test ./..."},
+			},
+			Mcp: &v1alpha1.MCPConfig{
+				Servers: []*v1alpha1.MCPServer{
+					{Name: "remote", Endpoint: "https://mcp.example.com"},
+					{Name: "stdio", Command: "npx", Args: []string{"-y", "@mcp/fs", "/workspace"}},
+				},
+				Registries: []*v1alpha1.MCPRegistry{
+					{Servers: []*v1alpha1.MCPServer{{Name: "reg-server-1"}}},
+				},
+			},
+		},
+		Status: &v1alpha1.WorkspaceStatus{Phase: "Ready"},
+	}
+
+	got := summarizeWorkspace(ws)
+	if got.GitRepos != 2 || got.MCPCount != 3 || got.Phase != "Ready" {
+		t.Fatalf("unexpected workspace summary counts: %+v", got)
+	}
+	wantRepos := []AXGitRepo{
+		{Name: "origin", Repo: "https://example.com/a.git", Branch: "release-1"},
+		{Name: "default-branch", Repo: "https://example.com/b.git", Branch: "main"},
+	}
+	if !reflect.DeepEqual(got.Repos, wantRepos) {
+		t.Fatalf("Repos = %+v, want %+v", got.Repos, wantRepos)
+	}
+	wantMCP := []AXMCPServer{
+		{Name: "remote", Endpoint: "https://mcp.example.com"},
+		{Name: "stdio", Endpoint: "npx -y @mcp/fs /workspace"},
+	}
+	if !reflect.DeepEqual(got.MCPServers, wantMCP) {
+		t.Fatalf("MCPServers = %+v, want %+v", got.MCPServers, wantMCP)
+	}
+	if !reflect.DeepEqual(got.Files, []string{"AGENTS.md", "src/config.yaml"}) {
+		t.Fatalf("Files = %v", got.Files)
+	}
+	if !reflect.DeepEqual(got.SetupCommands, []string{"npm ci", "go test ./..."}) {
+		t.Fatalf("SetupCommands = %v", got.SetupCommands)
+	}
+}
+
+type benchAXServer struct {
+	v1alpha1.UnimplementedAXServer
+	tasks      []*v1alpha1.Task
+	workspaces []*v1alpha1.Workspace
+	models     []*v1alpha1.Model
+	gateways   []*v1alpha1.Gateway
+}
+
+func newBenchAXServer70() *benchAXServer {
+	created := timestamppb.New(time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC))
+	s := &benchAXServer{
+		tasks:      make([]*v1alpha1.Task, 50),
+		workspaces: make([]*v1alpha1.Workspace, 10),
+		models:     make([]*v1alpha1.Model, 5),
+		gateways:   make([]*v1alpha1.Gateway, 5),
+	}
+	for i := range s.tasks {
+		cfg, _ := structpb.NewStruct(map[string]any{
+			"model":   fmt.Sprintf("gemini-model-%d", i%5),
+			"targets": []any{"worker-a", "worker-b"},
+		})
+		s.tasks[i] = &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{
+				Name:       fmt.Sprintf("task-%02d", i),
+				Atespace:   "default",
+				CreateTime: created,
+			},
+			Spec: &v1alpha1.TaskSpec{
+				Profile: &v1alpha1.Profile{
+					Image: "ghcr.io/rakyll/ax-images/gemini@sha256:e3d8d95",
+					Resources: &v1alpha1.ResourcesSpec{
+						Limits: &v1alpha1.ResourceList{Cpu: "2", Memory: "4Gi"},
+					},
+					AteTemplate: &v1alpha1.ObjectRef{Name: "ax-template-default"},
+				},
+				Commands:  []string{"/usr/local/bin/agent", "--mode", "serve"},
+				Env:       []*v1alpha1.EnvVar{{Name: "LOG_LEVEL", Value: "info"}, {Name: "AX_ROLE", Value: "worker"}},
+				Workspace: &v1alpha1.WorkspaceRef{Name: fmt.Sprintf("ws-%02d", i%10)},
+				Gateway:   &v1alpha1.GatewayRef{Name: fmt.Sprintf("gw-%02d", i%5)},
+				Goal:      &v1alpha1.Goal{Text: fmt.Sprintf("Analyze and remediate incident %02d in /workspace", i)},
+				Config:    cfg,
+				Debug:     i%2 == 0,
+			},
+			Status: &v1alpha1.TaskStatus{
+				State:        v1alpha1.TaskState_TASK_STATE_RUNNING,
+				Actor:        fmt.Sprintf("actor-%02d", i),
+				ActorUid:     fmt.Sprintf("uid-actor-%02d", i),
+				AteTemplate:  &v1alpha1.ObjectRef{Name: "ax-template-resolved"},
+				ResolvedArgv: []string{"/usr/local/bin/agent", "--mode", "serve"},
+				Conditions: []*v1alpha1.Condition{
+					{Type: "WorkspaceReady", Status: "True", Reason: "SetupComplete", Message: "Workspace mounted at /workspace", UpdateTime: created},
+					{Type: "Ready", Status: "True", Reason: "TaskRunning", Message: "Task sandbox is running", UpdateTime: created},
+				},
+			},
+		}
+	}
+	for i := range s.workspaces {
+		s.workspaces[i] = &v1alpha1.Workspace{
+			Metadata: &v1alpha1.ObjectMeta{Name: fmt.Sprintf("ws-%02d", i), Atespace: "default"},
+			Spec: &v1alpha1.WorkspaceSpec{
+				Setup: &v1alpha1.WorkspaceSetup{
+					Git: []*v1alpha1.GitRepo{
+						{Name: "origin", Repo: fmt.Sprintf("https://github.com/example/repo-%02d.git", i), Ref: "main"},
+					},
+					Files: []*v1alpha1.File{
+						{Path: "AGENTS.md", Content: "# Agent guidelines\n"},
+						{Path: "README.md", Content: "# Workspace\n"},
+					},
+					Commands: []string{"npm ci", "go mod download"},
+				},
+				Mcp: &v1alpha1.MCPConfig{
+					Servers: []*v1alpha1.MCPServer{
+						{Name: "docs", Endpoint: "https://mcp.example.com/docs"},
+						{Name: "local-fs", Command: "npx", Args: []string{"-y", "@modelcontextprotocol/server-filesystem", "/workspace"}},
+					},
+				},
+			},
+			Status: &v1alpha1.WorkspaceStatus{Phase: "Ready"},
+		}
+	}
+	for i := range s.models {
+		s.models[i] = &v1alpha1.Model{
+			Metadata: &v1alpha1.ObjectMeta{Name: fmt.Sprintf("gemini-model-%d", i), Atespace: "default"},
+			Spec: &v1alpha1.ModelSpec{
+				Provider:  "google",
+				Model:     fmt.Sprintf("gemini-2.5-pro-%d", i),
+				SecretKey: &v1alpha1.SecretKeyRef{Name: "gemini-key", Key: "api-key"},
+			},
+		}
+	}
+	for i := range s.gateways {
+		s.gateways[i] = &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: fmt.Sprintf("gw-%02d", i), Atespace: "default"},
+			Spec: &v1alpha1.GatewaySpec{
+				Egress: []*ateapipb.EgressRule{{
+					Https: &ateapipb.HttpsRule{
+						Hostnames: []string{"generativelanguage.googleapis.com", fmt.Sprintf("api-%02d.example.com", i)},
+						Effects: &ateapipb.HttpRuleEffects{
+							ReplaceHeaders: []*ateapipb.CredentialHeader{{
+								Header:        "x-goog-api-key",
+								CredentialUri: fmt.Sprintf("ate-secret://k8s.io/default/ax-system/gemini-key-%d/api-key", i),
+							}},
+						},
+					},
+				}},
+			},
+		}
+	}
+	return s
+}
+
+func (b *benchAXServer) ListTasks(_ context.Context, _ *v1alpha1.ListTasksRequest) (*v1alpha1.ListTasksResponse, error) {
+	return &v1alpha1.ListTasksResponse{Tasks: b.tasks}, nil
+}
+
+func (b *benchAXServer) ListWorkspaces(_ context.Context, _ *v1alpha1.ListWorkspacesRequest) (*v1alpha1.ListWorkspacesResponse, error) {
+	return &v1alpha1.ListWorkspacesResponse{Workspaces: b.workspaces}, nil
+}
+
+func (b *benchAXServer) ListModels(_ context.Context, _ *v1alpha1.ListModelsRequest) (*v1alpha1.ListModelsResponse, error) {
+	return &v1alpha1.ListModelsResponse{Models: b.models}, nil
+}
+
+func (b *benchAXServer) ListGateways(_ context.Context, _ *v1alpha1.ListGatewaysRequest) (*v1alpha1.ListGatewaysResponse, error) {
+	return &v1alpha1.ListGatewaysResponse{Gateways: b.gateways}, nil
+}
+
+func BenchmarkAXListScope70Resources(b *testing.B) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatalf("net.Listen: %v", err)
+	}
+	srv := grpc.NewServer()
+	v1alpha1.RegisterAXServer(srv, newBenchAXServer70())
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+
+	dialer := newAXDialer()
+	target := AXTarget{ServerURL: lis.Addr().String(), Atespace: "default"}
+	ctx := context.Background()
+
+	// Warm up and measure serialized Wails IPC JSON payload size.
+	warm := listAXScope(ctx, dialer, target)
+	if !warm.OK || len(warm.Tasks) != 50 || len(warm.Workspaces) != 10 || len(warm.Models) != 5 || len(warm.Gateways) != 5 {
+		b.Fatalf("unexpected warm snapshot: ok=%v tasks=%d ws=%d models=%d gw=%d err=%s",
+			warm.OK, len(warm.Tasks), len(warm.Workspaces), len(warm.Models), len(warm.Gateways), warm.Error)
+	}
+	payload, err := json.Marshal(warm)
+	if err != nil {
+		b.Fatalf("json.Marshal(snapshot): %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		snap := listAXScope(ctx, dialer, target)
+		if !snap.OK {
+			b.Fatalf("listAXScope failed: %s", snap.Error)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(len(payload)), "json-bytes/op")
 }

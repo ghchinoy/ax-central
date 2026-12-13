@@ -18,7 +18,10 @@ import {
   type A2APromptResult,
   type A2ATargetRequest,
   type AXActionRequest,
+  type AXResourceKind,
   type AXTarget,
+  type AXTaskItem,
+  type AXWorkspaceItem,
   type AgentCardResult,
   type CommandResult,
   ensureStudioBridge,
@@ -482,6 +485,58 @@ const result = (r: CommandResult) => ({
 });
 export type Result = ReturnType<typeof result>;
 
+function hasStructuredTaskFields(t: AXTaskItem): boolean {
+  return (
+    t.workspace !== undefined ||
+    t.image !== undefined ||
+    t.command !== undefined ||
+    t.env !== undefined ||
+    t.targets !== undefined ||
+    t.cpu !== undefined ||
+    t.memory !== undefined ||
+    t.debug !== undefined ||
+    t.createTime !== undefined ||
+    t.actorUid !== undefined ||
+    t.ateActorTemplate !== undefined ||
+    t.resolvedArgv !== undefined ||
+    t.goal !== undefined ||
+    t.gateway !== undefined ||
+    t.model !== undefined ||
+    t.conditions !== undefined
+  );
+}
+
+function taskDetailFromItem(t: AXTaskItem, cachedManifest: string): TaskDetail {
+  return {
+    workspace: t.workspace || undefined,
+    image: t.image || undefined,
+    command: t.command ?? [],
+    env: t.env ?? [],
+    ...(t.targets?.length ? { targets: t.targets } : {}),
+    cpu: t.cpu || undefined,
+    memory: t.memory || undefined,
+    debug: Boolean(t.debug),
+    createTime: t.createTime || undefined,
+    actorUid: t.actorUid || undefined,
+    ateActorTemplate: t.ateActorTemplate || undefined,
+    resolvedArgv: t.resolvedArgv,
+    goal: t.goal || undefined,
+    gateway: t.gateway || undefined,
+    model: t.model || undefined,
+    conditions: t.conditions ?? [],
+    manifest: t.manifest || cachedManifest,
+  };
+}
+
+function hasStructuredWorkspaceFields(w: AXWorkspaceItem): boolean {
+  return (
+    w.repos !== undefined ||
+    Array.isArray(w.mcpServers) ||
+    w.files !== undefined ||
+    w.setupCommands !== undefined
+  );
+}
+
 export class Store extends EventTarget {
   state: State = {
     section:
@@ -525,6 +580,9 @@ export class Store extends EventTarget {
   private nextID = 1;
   private detailSig = new Map<string, string>();
   private wsSig = new Map<string, string>();
+  private manifestCache = new Map<string, string>();
+  private manifestInflight = new Map<string, Promise<string>>();
+  private scopeSeq = 0;
   private prevTaskPhases = new Map<string, Phase>();
   private notifiedEvents = new Set<string>();
   private askedTask = new URLSearchParams(location.search).get("task");
@@ -615,6 +673,9 @@ export class Store extends EventTarget {
     }
     this.detailSig.clear();
     this.wsSig.clear();
+    this.scopeSeq++;
+    this.manifestCache.clear();
+    this.manifestInflight.clear();
     this.prevTaskPhases.clear();
     this.set({
       ...patch,
@@ -848,6 +909,13 @@ export class Store extends EventTarget {
     };
   }
 
+  private invalidateManifest(kind: AXResourceKind, name: string): void {
+    const ates = this.state.atespace || "default";
+    const key = `${kind}:${ates}/${name.trim()}`;
+    this.manifestCache.delete(key);
+    this.manifestInflight.delete(key);
+  }
+
   private async mutateViaGRPC(
     title: string,
     kind: AXActionRequest["kind"],
@@ -864,6 +932,7 @@ export class Store extends EventTarget {
         name,
       });
       if (res.ok) {
+        this.invalidateManifest(kind, name);
         this.log(title, `${kind}/${name} (${action} via gRPC)`, true);
         await this.refresh(true);
         return { status: 0, ok: true, stdout: "", stderr: "", error: "" };
@@ -899,6 +968,10 @@ export class Store extends EventTarget {
     stdin?: string,
   ): Promise<Result> {
     const r = await this.ax(args, stdin);
+    if (r.ok) {
+      this.manifestCache.clear();
+      this.manifestInflight.clear();
+    }
     this.log(title, r.ok ? r.stdout.trim() : r.error, r.ok);
     await this.refresh(true);
     return r;
@@ -931,6 +1004,117 @@ export class Store extends EventTarget {
     });
   }
 
+  private applyCachedManifest(
+    kind: AXResourceKind,
+    id: string,
+    yaml: string,
+  ): void {
+    if (kind === "task") {
+      const existing = this.state.details[id];
+      if (existing && existing.manifest !== yaml) {
+        this.set({
+          details: {
+            ...this.state.details,
+            [id]: { ...existing, manifest: yaml },
+          },
+        });
+      }
+    } else if (kind === "gateway") {
+      const idx = this.state.gateways.findIndex((g) => g.id === id);
+      if (idx >= 0 && this.state.gateways[idx].manifest !== yaml) {
+        const next = [...this.state.gateways];
+        next[idx] = { ...next[idx], manifest: yaml };
+        this.set({ gateways: next });
+      }
+    } else if (kind === "model") {
+      const idx = this.state.models.findIndex((m) => m.id === id);
+      if (idx >= 0 && this.state.models[idx].manifest !== yaml) {
+        const next = [...this.state.models];
+        next[idx] = { ...next[idx], manifest: yaml };
+        this.set({ models: next });
+      }
+    }
+  }
+
+  async loadManifest(kind: AXResourceKind, name: string): Promise<string> {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      throw new Error("Resource name is required");
+    }
+    const ates = this.state.atespace || "default";
+    const id = `${ates}/${trimmed}`;
+    const cacheKey = `${kind}:${id}`;
+
+    const cached = this.manifestCache.get(cacheKey);
+    if (cached !== undefined) {
+      this.applyCachedManifest(kind, id, cached);
+      return cached;
+    }
+
+    if (kind === "task") {
+      const existing = this.state.details[id]?.manifest;
+      if (existing) {
+        this.manifestCache.set(cacheKey, existing);
+        return existing;
+      }
+    } else if (kind === "gateway") {
+      const existing = this.state.gateways.find((g) => g.id === id)?.manifest;
+      if (existing) {
+        this.manifestCache.set(cacheKey, existing);
+        return existing;
+      }
+    } else if (kind === "model") {
+      const existing = this.state.models.find((m) => m.id === id)?.manifest;
+      if (existing) {
+        this.manifestCache.set(cacheKey, existing);
+        return existing;
+      }
+    }
+
+    const inflight = this.manifestInflight.get(cacheKey);
+    if (inflight) return inflight;
+
+    const reqScopeSeq = this.scopeSeq;
+    const promise = (async () => {
+      ensureStudioBridge();
+      let yaml = "";
+      if (window.studio.axGetManifest) {
+        const res = await window.studio.axGetManifest(
+          this.grpcTargetFor(this.state.context, this.state.atespace),
+          kind,
+          trimmed,
+        );
+        if (!res.ok) {
+          throw new Error(res.error || `Failed to load ${kind} manifest`);
+        }
+        yaml = res.manifest ?? "";
+      } else {
+        if (!isSafeResourceName(trimmed)) {
+          throw new Error(`Invalid ${kind} name: ${trimmed}`);
+        }
+        const r = await this.ax(["get", kind, trimmed]);
+        if (!r.ok) {
+          throw new Error(r.error || `Failed to load ${kind} manifest`);
+        }
+        yaml = r.stdout;
+      }
+      if (this.scopeSeq === reqScopeSeq) {
+        this.manifestCache.set(cacheKey, yaml);
+        this.applyCachedManifest(kind, id, yaml);
+      }
+      return yaml;
+    })();
+
+    this.manifestInflight.set(cacheKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.manifestInflight.get(cacheKey) === promise) {
+        this.manifestInflight.delete(cacheKey);
+      }
+    }
+  }
+
   async refresh(force = false): Promise<void> {
     if ((this.state.isRefreshing && !force) || !this.state.context) return;
     this.set({ isRefreshing: true });
@@ -955,13 +1139,22 @@ export class Store extends EventTarget {
             .map((t) => {
               const ates = t.atespace || this.state.atespace || "default";
               const id = `${ates}/${t.name}`;
-              const parsed = t.manifest ? parseTaskYAML(t.manifest) : undefined;
-              if (parsed) details[id] = parsed;
+              const phase = toPhase(t.state);
+              const prevPhase = this.prevTaskPhases.get(id);
+              if (prevPhase && prevPhase !== phase) {
+                this.manifestCache.delete(`task:${id}`);
+              }
+              const cached = this.manifestCache.get(`task:${id}`) ?? "";
+              if (t.manifest && !hasStructuredTaskFields(t)) {
+                details[id] = parseTaskYAML(t.manifest);
+              } else if (hasStructuredTaskFields(t) || cached) {
+                details[id] = taskDetailFromItem(t, cached);
+              }
               return {
                 id,
                 name: t.name,
                 atespace: ates,
-                phase: toPhase(t.state),
+                phase,
                 actor: t.actor || undefined,
                 age: t.age || "",
               };
@@ -972,41 +1165,62 @@ export class Store extends EventTarget {
             );
           workspaces = (snap.workspaces ?? []).map((w) => {
             const ates = w.atespace || this.state.atespace || "default";
+            const mcpCount =
+              typeof w.mcpCount === "number"
+                ? w.mcpCount
+                : typeof w.mcpServers === "number"
+                  ? w.mcpServers
+                  : Array.isArray(w.mcpServers)
+                    ? w.mcpServers.length
+                    : 0;
             const base: AXWorkspace = {
               id: `${ates}/${w.name}`,
               name: w.name,
               atespace: ates,
               gitCount: w.gitRepos ?? 0,
-              mcpCount: w.mcpServers ?? 0,
-              repos: [],
-              mcpServers: [],
-              files: [],
+              mcpCount,
+              repos: w.repos ?? [],
+              mcpServers: Array.isArray(w.mcpServers) ? w.mcpServers : [],
+              files: w.files ?? [],
+              ...(w.setupCommands?.length
+                ? { setupCommands: w.setupCommands }
+                : {}),
             };
-            return w.manifest ? parseWorkspaceYAML(w.manifest, base) : base;
+            return w.manifest && !hasStructuredWorkspaceFields(w)
+              ? parseWorkspaceYAML(w.manifest, base)
+              : base;
           });
           models = (snap.models ?? []).map((m) => {
             const ates = m.atespace || this.state.atespace || "default";
+            const id = `${ates}/${m.name}`;
             return {
-              id: `${ates}/${m.name}`,
+              id,
               name: m.name,
               atespace: ates,
               provider: m.provider || "",
               model: m.modelId || "",
               secretName: m.secretName || undefined,
               secretKey: m.secretKey || undefined,
-              manifest: m.manifest || undefined,
+              manifest:
+                m.manifest ||
+                this.manifestCache.get(`model:${id}`) ||
+                undefined,
             };
           });
           gateways = (snap.gateways ?? []).map((g) => {
             const ates = g.atespace || this.state.atespace || "default";
+            const id = `${ates}/${g.name}`;
             return {
-              id: `${ates}/${g.name}`,
+              id,
               name: g.name,
               atespace: ates,
               hosts: g.hosts ?? [],
               rules: g.rules ?? [],
               secretRefs: g.secretRefs ?? [],
-              manifest: g.manifest || undefined,
+              manifest:
+                g.manifest ||
+                this.manifestCache.get(`gateway:${id}`) ||
+                undefined,
             };
           });
         } else {
