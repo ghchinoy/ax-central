@@ -99,6 +99,9 @@ func (a *App) startup(ctx context.Context) {
 
 func (a *App) shutdown(_ context.Context) {
 	a.shell.CancelAll()
+	if a.axDialer != nil {
+		a.axDialer.Close()
+	}
 }
 
 func (a *App) emitMenu(action string) {

@@ -32,13 +32,13 @@ import (
 // internal/tunnel package currently references Unix-only syscall.Kill/Setpgid.
 // Direct ServerURL targets dial over gRPC; kubeconfig tunnel contexts fall back
 // cleanly to the ax CLI subprocess on Windows.
-func dialAX(_ context.Context, srvURL string, _ AXTarget) (v1alpha1.AXClient, *grpc.ClientConn, error) {
+func dialAX(_ context.Context, srvURL string, _ AXTarget) (v1alpha1.AXClient, *grpc.ClientConn, func(), error) {
 	if srvURL == "" {
-		return nil, nil, fmt.Errorf("direct gRPC tunnel dialing requires Unix; falling back to ax CLI")
+		return nil, nil, nil, fmt.Errorf("direct gRPC tunnel dialing requires Unix; falling back to ax CLI")
 	}
 	u, err := url.Parse(srvURL)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	host := u.Host
 	if u.Port() == "" {
@@ -54,7 +54,7 @@ func dialAX(_ context.Context, srvURL string, _ AXTarget) (v1alpha1.AXClient, *g
 	}
 	conn, err := grpc.NewClient(host, grpc.WithTransportCredentials(creds))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return v1alpha1.NewAXClient(conn), conn, nil
+	return v1alpha1.NewAXClient(conn), conn, nil, nil
 }
