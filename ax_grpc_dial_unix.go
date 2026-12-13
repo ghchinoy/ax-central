@@ -133,14 +133,12 @@ func startKubeconfigPortForward(ctx context.Context, target AXTarget) (string, f
 		defer func() { _ = pr.Close() }()
 		buf := make([]byte, 1024)
 		var out strings.Builder
-		sentPort := false
 		for {
 			n, rerr := pr.Read(buf)
-			if n > 0 && !sentPort {
+			if n > 0 {
 				out.Write(buf[:n])
 				if m := kubePortForwardRe.FindStringSubmatch(out.String()); len(m) > 1 {
 					if p, cerr := strconv.Atoi(m[1]); cerr == nil && p > 0 {
-						sentPort = true
 						portCh <- p
 						_, _ = io.Copy(io.Discard, pr)
 						return
@@ -148,9 +146,7 @@ func startKubeconfigPortForward(ctx context.Context, target AXTarget) (string, f
 				}
 			}
 			if rerr != nil {
-				if !sentPort {
-					errCh <- fmt.Errorf("kubectl port-forward exited: %s", strings.TrimSpace(out.String()))
-				}
+				errCh <- fmt.Errorf("kubectl port-forward exited: %s", strings.TrimSpace(out.String()))
 				return
 			}
 		}
