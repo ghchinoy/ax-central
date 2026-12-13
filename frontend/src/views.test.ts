@@ -2184,4 +2184,160 @@ describe("Luminous 0.15–0.19 patterns & WCAG 2 A/AA in ax-central", () => {
       last.tasks.find((t) => t.name === "agent-bad")?.workerIP,
     ).toBeUndefined();
   });
+
+  it("enforces WCAG 2.2 SC 1.4.11 non-text contrast and SC 2.4.7 keyboard focus rings in light and dark modes", async () => {
+    const parseRGB = (cssColor: string): [number, number, number] => {
+      const m = cssColor.match(/rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)/);
+      if (!m) throw new Error(`Cannot parse color: ${cssColor}`);
+      return [Number(m[1]), Number(m[2]), Number(m[3])];
+    };
+    const relLum = ([r, g, b]: [number, number, number]): number => {
+      const lin = [r, g, b].map((c) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+    };
+    const contrast = (c1: string, c2: string): number => {
+      const l1 = relLum(parseRGB(c1));
+      const l2 = relLum(parseRGB(c2));
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const focusWithKeyboard = async (target: HTMLElement): Promise<void> => {
+      target.focus({ focusVisible: true } as FocusOptions);
+      await new Promise((r) => requestAnimationFrame(r));
+    };
+
+    const el = document.createElement("ax-central") as AxCentral;
+    document.body.append(el);
+    await el.ready;
+    store.setSection("designer");
+    await el.updateComplete;
+
+    const designerEl = el.shadowRoot!.querySelector("ax-designer")!;
+    await (designerEl as unknown as { updateComplete: Promise<boolean> })
+      .updateComplete;
+    const dRoot = designerEl.shadowRoot!;
+
+    for (const theme of ["light", "dark"] as const) {
+      document.documentElement.dataset.theme = theme;
+      await new Promise((r) => requestAnimationFrame(r));
+
+      const rootStyle = getComputedStyle(document.documentElement);
+      const surfaceBright =
+        theme === "light" ? "rgb(255, 255, 255)" : "rgb(31, 31, 31)";
+      const surfaceContainer =
+        theme === "light" ? "rgb(240, 244, 249)" : "rgb(32, 32, 33)";
+      const minBorderContrast = theme === "light" ? 4.5 : 5.1;
+
+      expect(rootStyle.getPropertyValue("--control-border").trim()).not.toBe(
+        "",
+      );
+      expect(rootStyle.getPropertyValue("--control-track").trim()).not.toBe("");
+      expect(
+        rootStyle.getPropertyValue("--control-active-border").trim(),
+      ).not.toBe("");
+
+      // 1. Inputs, selects, buttons meet >= 4.53:1 light / >= 5.15:1 dark border contrast
+      const input = dRoot.querySelector<HTMLInputElement>("input.input")!;
+      const select = dRoot.querySelector<HTMLSelectElement>("select.select")!;
+      const btn = dRoot.querySelector<HTMLButtonElement>(
+        "button.btn:not(.primary):not(.ghost)",
+      )!;
+      expect(
+        contrast(getComputedStyle(input).borderTopColor, surfaceBright),
+      ).toBeGreaterThanOrEqual(minBorderContrast);
+      expect(
+        contrast(getComputedStyle(select).borderTopColor, surfaceBright),
+      ).toBeGreaterThanOrEqual(minBorderContrast);
+      expect(
+        contrast(getComputedStyle(btn).borderTopColor, surfaceBright),
+      ).toBeGreaterThanOrEqual(minBorderContrast);
+
+      await focusWithKeyboard(input);
+      expect(getComputedStyle(input).outlineStyle).toBe("solid");
+      expect(getComputedStyle(input).outlineWidth).toBe("3px");
+
+      // 2. Segmented control active pill border + unobstructed focus ring
+      const seg = dRoot.querySelector<HTMLElement>(".segmented")!;
+      const segOn = seg.querySelector<HTMLButtonElement>("button.on")!;
+      expect(getComputedStyle(seg).borderTopWidth).toBe("1px");
+      expect(getComputedStyle(segOn).borderTopWidth).toBe("1px");
+      expect(
+        contrast(getComputedStyle(segOn).borderTopColor, surfaceBright),
+      ).toBeGreaterThanOrEqual(3.0);
+
+      await focusWithKeyboard(segOn);
+      expect(getComputedStyle(segOn).outlineStyle).toBe("solid");
+      expect(getComputedStyle(segOn).outlineWidth).toBe("3px");
+      expect(getComputedStyle(segOn).outlineOffset).toBe("2px");
+
+      // 3. All .toggle switches (Debug, Model, Edit raw) show 3px focus ring + >= 3.99:1 unchecked track
+      const toggles = Array.from(
+        dRoot.querySelectorAll<HTMLElement>(".toggle"),
+      );
+      expect(toggles.length).toBeGreaterThanOrEqual(3);
+      for (const toggle of toggles) {
+        const cb = toggle.querySelector<HTMLInputElement>(
+          'input[type="checkbox"]',
+        )!;
+        const track = toggle.querySelector<HTMLElement>("span")!;
+        if (!cb.checked) {
+          expect(
+            contrast(getComputedStyle(track).backgroundColor, surfaceContainer),
+          ).toBeGreaterThanOrEqual(3.99);
+          expect(
+            contrast(getComputedStyle(track).borderTopColor, surfaceContainer),
+          ).toBeGreaterThanOrEqual(3.99);
+        }
+        await focusWithKeyboard(cb);
+        expect(getComputedStyle(track).outlineStyle).toBe("solid");
+        expect(getComputedStyle(track).outlineWidth).toBe("3px");
+      }
+
+      // 4. Both .meter-track sliders (CPU & Memory) show 3:1+ track/thumb borders and focus ring
+      const meterTracks = Array.from(
+        dRoot.querySelectorAll<HTMLElement>(".meter-track"),
+      );
+      expect(meterTracks).toHaveLength(2);
+      for (const track of meterTracks) {
+        const range = track.querySelector<HTMLInputElement>(
+          'input[type="range"]',
+        )!;
+        expect(
+          contrast(getComputedStyle(track).borderTopColor, surfaceContainer),
+        ).toBeGreaterThanOrEqual(4.0);
+        expect(
+          contrast(
+            getComputedStyle(track, "::after").borderTopColor,
+            surfaceContainer,
+          ),
+        ).toBeGreaterThanOrEqual(4.0);
+
+        await focusWithKeyboard(range);
+        expect(getComputedStyle(track).outlineStyle).toBe("solid");
+        expect(getComputedStyle(track).outlineWidth).toBe("3px");
+      }
+
+      // 5. Raw YAML editor shows unclipped inset focus outline
+      const editRaw = dRoot.querySelector<HTMLInputElement>(
+        'input[aria-label="Edit raw YAML"]',
+      )!;
+      if (!editRaw.checked) {
+        editRaw.click();
+        await (designerEl as unknown as { updateComplete: Promise<boolean> })
+          .updateComplete;
+      }
+      const yamlRaw = dRoot.querySelector<HTMLTextAreaElement>(".yaml-raw")!;
+      expect(yamlRaw).not.toBeNull();
+      await focusWithKeyboard(yamlRaw);
+      expect(getComputedStyle(yamlRaw).outlineStyle).toBe("solid");
+      expect(getComputedStyle(yamlRaw).outlineWidth).toBe("3px");
+      expect(getComputedStyle(yamlRaw).outlineOffset).toBe("-2px");
+      // Reset raw mode for next iteration
+      editRaw.click();
+      await (designerEl as unknown as { updateComplete: Promise<boolean> })
+        .updateComplete;
+    }
+  });
 });

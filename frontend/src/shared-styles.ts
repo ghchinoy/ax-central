@@ -82,7 +82,7 @@ export const sharedStyles = css`
     height: 30px;
     padding: 0 13px;
     border-radius: 999px;
-    border: 1px solid var(--outline-variant);
+    border: 1px solid var(--control-border);
     background: var(--surface-bright);
     color: var(--on-surface);
     cursor: pointer;
@@ -148,10 +148,9 @@ export const sharedStyles = css`
     height: 30px;
     padding: 0 10px;
     border-radius: var(--radius-s);
-    border: 1px solid var(--outline-variant);
+    border: 1px solid var(--control-border);
     background: var(--surface-bright);
     color: var(--on-surface);
-    outline: none;
     min-width: 0;
   }
   .textarea {
@@ -165,6 +164,12 @@ export const sharedStyles = css`
   .textarea:focus {
     border-color: var(--primary);
     box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .input:focus-visible,
+  .select:focus-visible,
+  .textarea:focus-visible {
+    outline: var(--focus);
+    outline-offset: 2px;
   }
   .input.mono {
     font-family: var(--font-mono);
@@ -183,10 +188,11 @@ export const sharedStyles = css`
     gap: 2px;
     padding: 3px;
     border-radius: 999px;
+    border: 1px solid var(--control-border);
     background: var(--surface-dim);
   }
   .segmented button {
-    border: 0;
+    border: 1px solid transparent;
     background: transparent;
     height: 24px;
     padding: 0 12px;
@@ -212,9 +218,8 @@ export const sharedStyles = css`
       var(--surface-container-highest)
     );
     color: var(--on-surface);
+    border: 1px solid var(--control-active-border);
     box-shadow: var(--shadow-1);
-    outline: 1px solid light-dark(transparent, var(--on-surface-low));
-    outline-offset: -1px;
   }
 
   .toggle {
@@ -235,7 +240,8 @@ export const sharedStyles = css`
     position: absolute;
     inset: 0;
     border-radius: 18px;
-    background: var(--outline-variant);
+    background: var(--control-track);
+    border: 1px solid var(--control-border);
     transition: background var(--duration-fast) var(--easing-standard);
   }
   .toggle span::after {
@@ -243,8 +249,8 @@ export const sharedStyles = css`
     position: absolute;
     width: 14px;
     height: 14px;
-    left: 2px;
-    top: 2px;
+    left: 1px;
+    top: 1px;
     border-radius: 50%;
     background: #fff;
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
@@ -252,9 +258,15 @@ export const sharedStyles = css`
   }
   .toggle input:checked + span {
     background: var(--primary);
+    border-color: var(--primary);
   }
   .toggle input:checked + span::after {
     transform: translateX(14px);
+  }
+  .toggle input:focus-visible + span {
+    outline: var(--focus);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 2px var(--surface-bright);
   }
 
   input[type="range"] {
@@ -487,7 +499,7 @@ export const sharedStyles = css`
     overflow: auto;
     border-radius: var(--radius-m);
     background: var(--surface-bright);
-    border: 1px solid var(--outline-variant);
+    border: 1px solid var(--control-border);
   }
   .menu-item {
     display: flex;
@@ -594,5 +606,58 @@ export const sharedStyles = css`
   .console-empty {
     color: #8e8e93;
     padding-top: 4px;
+  }
+
+  @media (forced-colors: active) {
+    a:focus-visible,
+    button:focus-visible,
+    input:focus-visible,
+    select:focus-visible,
+    textarea:focus-visible,
+    summary:focus-visible,
+    .input:focus-visible,
+    .select:focus-visible,
+    .textarea:focus-visible,
+    .toggle input:focus-visible + span {
+      outline: 3px solid Highlight;
+      outline-offset: 2px;
+    }
+    .btn,
+    .input,
+    .select,
+    .textarea,
+    .menu {
+      border-color: ButtonText;
+    }
+    .btn.ghost {
+      border-color: transparent;
+    }
+    .segmented {
+      border: 1px solid CanvasText;
+    }
+    .segmented button.on {
+      border: 2px solid Highlight;
+      background: Highlight;
+      color: HighlightText;
+      forced-color-adjust: none;
+    }
+    .toggle span {
+      border: 1px solid ButtonText;
+      background: Canvas;
+    }
+    .toggle span::after {
+      background: ButtonText;
+      border: 1px solid ButtonText;
+      forced-color-adjust: none;
+    }
+    .toggle input:checked + span {
+      background: Highlight;
+      border-color: Highlight;
+      forced-color-adjust: none;
+    }
+    .toggle input:checked + span::after {
+      background: HighlightText;
+      border-color: HighlightText;
+    }
   }
 `;
